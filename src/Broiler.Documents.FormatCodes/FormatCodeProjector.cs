@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using Broiler.Documents.Model;
@@ -29,6 +30,7 @@ public sealed class FormatCodeProjector
             var paragraphRange = new RichTextRange(paragraphStart, paragraphEnd);
 
             EmitParagraphStyle(builder, paragraph.Style, paragraphStart, paragraphRange);
+            EmitAnchoredShapes(builder, document, paragraphIndex, paragraphStart);
 
             InlineStyle previousStyle = InlineStyle.Default;
             RichTextRange previousRange = RichTextRange.Caret(paragraphStart);
@@ -47,7 +49,7 @@ public sealed class FormatCodeProjector
                     runStart,
                     previousRange,
                     currentRange);
-                EmitContent(builder, paragraph.Text, paragraphIndex, offset, run.Length, run.Style.IsNote);
+                EmitContent(builder, paragraph.Text, paragraphIndex, offset, run.Length, run.Style.IsNote, run.Style.Image);
 
                 previousStyle = run.Style;
                 previousRange = currentRange;
@@ -290,7 +292,8 @@ public sealed class FormatCodeProjector
         int paragraphIndex,
         int start,
         int length,
-        bool note = false)
+        bool note = false,
+        InlineImage? image = null)
     {
         int end = start + length;
         int offset = start;
@@ -343,7 +346,12 @@ public sealed class FormatCodeProjector
                 case InlineImage.Placeholder:
                     // The character an image occupies. Removing the token
                     // removes that character, which is what deletes the picture.
-                    builder.AddToken(FormatCodeTokenKind.StructureCode, "[Image]", sourceBefore, sourceAfter,
+                    string imageTag = image is not null &&
+                        builder.Options.SelectedRange is { } selected &&
+                        selected.Start == affected.Start && selected.End == affected.End
+                        ? FormatImageTag("Image", image, image.Width, image.Height, builder.Options)
+                        : "[Image]";
+                    builder.AddToken(FormatCodeTokenKind.StructureCode, imageTag, sourceBefore, sourceAfter,
                         affected, FormatCodeMappingMode.Expanded,
                         StructureDescriptor(FormatCodeProperty.Image, affected));
                     break;
@@ -488,6 +496,108 @@ public sealed class FormatCodeProjector
         FormatCodeProperty property,
         RichTextRange range) =>
         new(property, new ReplaceFormatCodeTextIntent(range, string.Empty));
+
+    private static void EmitAnchoredShapes(
+        ProjectionBuilder builder,
+        RichTextDocument document,
+        int paragraphIndex,
+        RichTextPosition paragraphStart)
+    {
+        if (document.Shapes.Count == 0)
+            return;
+
+        var anchorRange = RichTextRange.Caret(paragraphStart);
+        for (int shapeIndex = 0; shapeIndex < document.Shapes.Count; shapeIndex++)
+        {
+            DocumentShape shape = document.Shapes[shapeIndex];
+            int anchoredParagraph = Math.Clamp(shape.ParagraphIndex, 0, document.ParagraphCount - 1);
+            if (anchoredParagraph != paragraphIndex)
+                continue;
+
+            bool isSelected = ReferenceEquals(shape, builder.Options.SelectedShape);
+            string displayText;
+            if (shape.Image is { } floatingImage)
+            {
+                displayText = isSelected
+                    ? FormatImageTag("Floating Image", floatingImage, shape.Width, shape.Height, builder.Options)
+                    : "[Floating Image]";
+            }
+            else if (shape.IsTextFrame)
+            {
+                displayText = isSelected
+                    ? FormatShapeTag("Text Box", shape, builder.Options)
+                    : "[Text Box]";
+            }
+            else
+            {
+                string kind = $"Shape {shape.Geometry}";
+                displayText = isSelected
+                    ? FormatShapeTag(kind, shape, builder.Options)
+                    : $"[{kind}]";
+            }
+
+            builder.AddToken(
+                FormatCodeTokenKind.StructureCode,
+                displayText,
+                paragraphStart,
+                paragraphStart,
+                anchorRange,
+                FormatCodeMappingMode.Boundary,
+                new FormatCodeTokenEditDescriptor(
+                    FormatCodeProperty.Shape,
+                    new RemoveFormatCodeShapeIntent(anchorRange, shapeIndex)));
+        }
+    }
+
+    private static string FormatImageTag(
+        string tag,
+        InlineImage image,
+        double? width,
+        double? height,
+        FormatCodeProjectionOptions options)
+    {
+        string media = image.Resource.TryGetEncoded(out var bytes, out var type)
+            ? $"{type}, {bytes.Length.ToString(CultureInfo.InvariantCulture)} bytes"
+            : "decoded pixels";
+        var sb = new StringBuilder();
+        sb.Append('[').Append(tag).Append(' ')
+            .Append(FormatDimension(width)).Append(" × ").Append(FormatDimension(height))
+            .Append(" pt; ").Append(media);
+        if (!string.IsNullOrWhiteSpace(image.Name))
+            sb.Append("; name=\"").Append(EscapeQuoted(SingleLine(image.Name), options)).Append('"');
+        if (!string.IsNullOrWhiteSpace(image.AltText))
+            sb.Append("; alt=\"").Append(EscapeQuoted(SingleLine(image.AltText), options)).Append('"');
+        if (image.IsMissingPayload)
+            sb.Append("; payload unavailable");
+        sb.Append(']');
+        return sb.ToString();
+    }
+
+    private static string FormatShapeTag(string tag, DocumentShape shape, FormatCodeProjectionOptions options)
+    {
+        var sb = new StringBuilder();
+        sb.Append('[').Append(tag).Append(' ')
+            .Append(FormatDimension(shape.Width)).Append(" × ").Append(FormatDimension(shape.Height))
+            .Append(" pt; wrap=").Append(shape.Wrap);
+        if (shape.Paragraphs.Count > 0)
+        {
+            string preview = SingleLine(string.Join(" ", shape.Paragraphs.Select(p => p.Text))).Trim();
+            if (preview.Length > 0)
+            {
+                if (preview.Length > 80)
+                    preview = preview[..80] + "…";
+                sb.Append("; text=\"").Append(EscapeQuoted(preview, options)).Append('"');
+            }
+        }
+        sb.Append(']');
+        return sb.ToString();
+    }
+
+    private static string FormatDimension(double? value) =>
+        value?.ToString("0.##", CultureInfo.InvariantCulture) ?? "auto";
+
+    private static string SingleLine(string text) =>
+        text.Replace("\r", " ").Replace("\n", " ").Replace("\t", " ");
 
     private static bool InlinePropertyIsActive(int property, InlineStyle style) => property switch
     {

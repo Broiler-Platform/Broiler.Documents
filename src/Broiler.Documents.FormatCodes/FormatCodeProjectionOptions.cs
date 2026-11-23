@@ -23,6 +23,18 @@ public sealed record FormatCodeProjectionOptions
     /// <see cref="FormatCodeProjection.Text"/>.
     /// </summary>
     public FormatCodePendingStyle? PendingStyle { get; init; }
+
+    /// <summary>
+    /// Optional document selection range. When an inline image's range matches this
+    /// selection, its projected <c>[Image ...]</c> token expands to include its properties.
+    /// </summary>
+    public RichTextRange? SelectedRange { get; init; }
+
+    /// <summary>
+    /// Optional selected floating graphic. When a floating shape matches this reference,
+    /// its projected token expands to include its properties.
+    /// </summary>
+    public DocumentShape? SelectedShape { get; init; }
 }
 
 /// <summary>A transient caret style that has not yet changed the document.</summary>

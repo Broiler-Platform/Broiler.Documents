@@ -20,6 +20,9 @@ public sealed record ApplyFormatCodeInlineIntent(RichTextRange Range, InlineStyl
 /// <summary>Applies an exact paragraph delta to an explicit source range.</summary>
 public sealed record ApplyFormatCodeParagraphIntent(RichTextRange Range, ParagraphStyleDelta Delta) : FormatCodeEditIntent(Range);
 
+/// <summary>Removes a floating graphic anchored in the document.</summary>
+public sealed record RemoveFormatCodeShapeIntent(RichTextRange Range, int ShapeIndex) : FormatCodeEditIntent(Range);
+
 /// <summary>The model property represented by an editable code token.</summary>
 public enum FormatCodeProperty
 {
@@ -64,6 +67,7 @@ public enum FormatCodeProperty
     BaselineShift,
     Language,
     CharacterStyle,
+    Shape,
 }
 
 /// <summary>
@@ -148,6 +152,7 @@ public static class FormatCodeEditValidator
             ReplaceFormatCodeTextIntent replace => ValidateReplacement(document, replace, limits),
             ApplyFormatCodeInlineIntent inline => ValidateInline(inline.Delta, limits),
             ApplyFormatCodeParagraphIntent paragraph => ValidateParagraph(paragraph.Delta),
+            RemoveFormatCodeShapeIntent shape => ValidateShapeRemoval(document, shape),
             _ => FormatCodeEditValidationResult.Invalid("FCEDIT002"),
         };
     }
@@ -230,6 +235,11 @@ public static class FormatCodeEditValidator
             return FormatCodeEditValidationResult.Invalid("FCEDIT033");
         return FormatCodeEditValidationResult.Valid;
     }
+
+    private static FormatCodeEditValidationResult ValidateShapeRemoval(RichTextDocument document, RemoveFormatCodeShapeIntent intent) =>
+        intent.ShapeIndex >= 0 && intent.ShapeIndex < document.Shapes.Count
+            ? FormatCodeEditValidationResult.Valid
+            : FormatCodeEditValidationResult.Invalid("FCEDIT040");
 
     private static bool IsAllowedLink(string href)
     {

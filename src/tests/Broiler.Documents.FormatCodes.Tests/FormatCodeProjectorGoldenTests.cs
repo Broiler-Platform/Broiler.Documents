@@ -182,4 +182,55 @@ public sealed class FormatCodeProjectorGoldenTests
         Assert.DoesNotContain(projection.Diagnostics, d => d.Code == "FC1001");
     }
 
+    [Fact]
+    public void Selected_Inline_Image_Expands_Properties_Inside_Image_Tag()
+    {
+        var image = new InlineImage(new byte[] { 1, 2, 3, 4 }, "image/png", 90, 60, "Alt text", "Sample");
+        RichTextDocument document = RichTextDocument.FromParagraphs(
+        [
+            RichTextParagraph.Create(InlineImage.PlaceholderText, InlineStyle.Default with { Image = image }),
+        ]);
+        var imageRange = new RichTextRange(document.PositionAt(0, 0), document.PositionAt(0, 1));
+
+        FormatCodeProjection unselected = FormatCodeProjector.Project(
+            document, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal("[Image]", unselected.Text);
+
+        FormatCodeProjection selected = FormatCodeProjector.Project(
+            document,
+            new FormatCodeProjectionOptions { SelectedRange = imageRange },
+            TestContext.Current.CancellationToken);
+        Assert.Equal("[Image 90 × 60 pt; image/png, 4 bytes; name=\"Sample\"; alt=\"Alt text\"]", selected.Text);
+        FormatCodeToken token = Assert.Single(selected.Tokens);
+        Assert.Equal(FormatCodeProperty.Image, token.EditDescriptor?.Property);
+    }
+
+    [Fact]
+    public void Floating_Graphics_Project_As_Structure_Codes_With_Removal_Intents()
+    {
+        var image = new InlineImage(new byte[] { 1, 2, 3 }, "image/png", 80, 40, "Logo");
+        var floatingImage = new DocumentShape(0, 10, 20, 80, 40, image: image);
+        var textBox = new DocumentShape(0, 0, 0, 200, 100, paragraphs: [RichTextParagraph.Plain("Note")], wrap: ShapeWrap.Square) { IsTextFrame = true };
+        var ellipse = new DocumentShape(0, 0, 0, 50, 50, geometry: ShapeGeometry.Ellipse, wrap: ShapeWrap.None);
+        RichTextDocument document = RichTextDocument.FromPlainText("Body")
+            .WithShapes([floatingImage, textBox, ellipse]);
+
+        FormatCodeProjection unselected = FormatCodeProjector.Project(
+            document, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal("[Floating Image][Text Box][Shape Ellipse]Body", unselected.Text);
+
+        FormatCodeProjection selected = FormatCodeProjector.Project(
+            document,
+            new FormatCodeProjectionOptions { SelectedShape = textBox },
+            TestContext.Current.CancellationToken);
+        Assert.Equal("[Floating Image][Text Box 200 × 100 pt; wrap=Square; text=\"Note\"][Shape Ellipse]Body", selected.Text);
+
+        FormatCodeToken textBoxToken = selected.Tokens[1];
+        Assert.Equal(FormatCodeProperty.Shape, textBoxToken.EditDescriptor?.Property);
+        var removeIntent = Assert.IsType<RemoveFormatCodeShapeIntent>(textBoxToken.EditDescriptor?.RemovalIntent);
+        Assert.Equal(1, removeIntent.ShapeIndex);
+        Assert.True(FormatCodeEditValidator.Validate(document, removeIntent).IsValid);
+        Assert.False(FormatCodeEditValidator.Validate(document, new RemoveFormatCodeShapeIntent(removeIntent.Range, 99)).IsValid);
+    }
+
 }
