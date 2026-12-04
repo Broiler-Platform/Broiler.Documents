@@ -23,6 +23,18 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Broiler.Documents.Tests" />
+    <!-- Companion codecs and the command-line tool use shared internal helpers. -->
+    <InternalsVisibleTo Include="Broiler.Documents.Csv" />
+    <InternalsVisibleTo Include="Broiler.Documents.Doc" />
+    <InternalsVisibleTo Include="Broiler.Documents.Docx" />
+    <InternalsVisibleTo Include="Broiler.Documents.Html" />
+    <InternalsVisibleTo Include="Broiler.Documents.Markdown" />
+    <InternalsVisibleTo Include="Broiler.Documents.Ods" />
+    <InternalsVisibleTo Include="Broiler.Documents.Odt" />
+    <InternalsVisibleTo Include="Broiler.Documents.Pdf" />
+    <InternalsVisibleTo Include="Broiler.Documents.Rtf" />
+    <InternalsVisibleTo Include="Broiler.Documents.Xlsx" />
+    <InternalsVisibleTo Include="broilerdoc" />
   </ItemGroup>
 
 </Project>

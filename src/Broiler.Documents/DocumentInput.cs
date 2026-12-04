@@ -301,26 +301,7 @@ public abstract class DocumentInput : IDisposable
         protected override ReadOnlyMemory<byte> MaterializeCore(long maxBytes)
         {
             using Stream stream = OpenStreamCore();
-            var buffer = new MemoryStream();
-            byte[] chunk = ArrayPool<byte>.Shared.Rent(81920);
-            try
-            {
-                while (true)
-                {
-                    int read = stream.Read(chunk, 0, chunk.Length);
-                    if (read == 0)
-                        break;
-                    if (buffer.Length + read > maxBytes)
-                        throw TooLarge(maxBytes);
-                    buffer.Write(chunk, 0, read);
-                }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(chunk);
-            }
-
-            return buffer.ToArray();
+            return BoundedStreamReader.ReadStrict(stream, maxBytes);
         }
 
         protected override async ValueTask<ReadOnlyMemory<byte>> MaterializeAsyncCore(long maxBytes, CancellationToken cancellationToken)

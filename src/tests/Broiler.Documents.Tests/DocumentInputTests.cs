@@ -112,6 +112,46 @@ public sealed class DocumentInputTests
         Assert.Throws<DocumentException>(() => input.Materialize(1024));
     }
 
+    [Theory]
+    [InlineData(0, "", true)]
+    [InlineData(2, "ab", true)]
+    [InlineData(3, "abc", false)]
+    [InlineData(4, "abc", false)]
+    public void Bounded_Read_Returns_The_Prefix_And_Reports_Only_Actual_Overflow(
+        int maxBytes, string expected, bool truncated)
+    {
+        using var source = new MemoryStream(Bytes("-abc"));
+        source.Position = 1;
+
+        BoundedReadBuffer result = BoundedStreamReader.Read(source, maxBytes, TestContext.Current.CancellationToken);
+
+        Assert.Equal(Bytes(expected), result.Bytes);
+        Assert.Equal(truncated, result.Truncated);
+        Assert.True(source.CanRead);
+    }
+
+    [Fact]
+    public void Overflow_Probe_Retains_The_Read_That_Exceeds_The_Limit()
+    {
+        using var source = new ForwardOnlyStream(Bytes("abc"));
+
+        byte[] result = BoundedStreamReader.ReadWithOverflowProbe(source, 2, TestContext.Current.CancellationToken);
+
+        Assert.Equal(Bytes("abc"), result);
+        Assert.Equal(1, source.ReadCalls);
+    }
+
+    [Fact]
+    public void A_Cancelled_Bounded_Read_Leaves_The_Source_Untouched()
+    {
+        using var source = new ForwardOnlyStream(Bytes("abc"));
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() => BoundedStreamReader.Read(source, 2, cancellation.Token));
+        Assert.Equal(0, source.ReadCalls);
+    }
+
     [Fact]
     public void A_Known_Length_Rejects_An_Oversized_Source_Before_Reading_It()
     {
