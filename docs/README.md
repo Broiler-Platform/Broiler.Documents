@@ -11,6 +11,7 @@ place for rights and provenance.
 | [ip/](ip/README.md) | Rights and provenance | The standard of review, one register per format, PDF approved sources, the PDF corpus manifest, and review briefs |
 | [guides/](guides/) | Using and testing | [CLI](guides/cli.md), [packaging and releases](guides/packaging.md), [corpus suite](guides/corpus-suite.md), [office conformance suite](guides/office-conformance.md) |
 | [adr/](adr/README.md) | Decisions | Why the component is shaped the way it is |
+| [audits/](audits/2026-11-architecture-audit/README.md) | Architecture & code audits | Post-feature-complete architecture analysis, consolidation roadmap, and validation reports |
 | [GRAMMAR.md](../src/Broiler.Documents.FormatCodes/GRAMMAR.md) | Specification | Formatting Codes grammar, version 1 |
 
 ## Keeping it that way
