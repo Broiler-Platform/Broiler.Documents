@@ -267,13 +267,20 @@ internal sealed class LineWrapper(double tabStopPoints, IDocumentTextMeasurer? t
 
             if (current.Count == 0 && token.Width > maxWidth)
             {
-                foreach (LayoutToken chunk in BreakToken(token, maxWidth))
+                foreach (var split in ParagraphComposer.ComposeLines(
+                    [new ParagraphItem<LayoutToken>(token, token.Width)],
+                    _ => maxWidth,
+                    (word, width) => BreakToken(word, width).Select(part => new ParagraphItem<LayoutToken>(part, part.Width)),
+                    sourceStart: word => word.Pieces[0].SourceOffset))
                 {
-                    if (current.Count > 0 && currentWidth + chunk.Width > maxWidth)
-                        Flush();
+                    foreach (LayoutToken part in split.Items)
+                        current.AddRange(part.Pieces);
+                    currentWidth += split.Advance;
 
-                    current.AddRange(chunk.Pieces);
-                    currentWidth += chunk.Width;
+                    // A non-final line carries the source start of the next
+                    // part. Flushing here supplies the next band's actual width.
+                    if (split.NextSourceOffset.HasValue)
+                        Flush();
                 }
 
                 continue;
@@ -399,8 +406,9 @@ internal sealed class LineWrapper(double tabStopPoints, IDocumentTextMeasurer? t
     /// <paramref name="skipped"/> characters into it.
     /// </summary>
     private static LayoutPiece Retext(LayoutPiece source, string text, double width, int skipped) =>
-        new(text, source.Font, source.Color, source.Highlight, source.Underline, 
-            source.Strikethrough, source.Link, null, width, source.Ascent, source.Descent, lineGap: source.LineGap)
+        new(text, source.Font, source.Color, source.Highlight, source.Underline,
+            source.Strikethrough, source.Link, null, width, source.Ascent, source.Descent,
+            oblique: source.Oblique, lineGap: source.LineGap)
         {
             Rise = source.Rise,
             Note = source.Note,

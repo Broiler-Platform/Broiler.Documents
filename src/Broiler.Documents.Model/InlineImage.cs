@@ -521,9 +521,8 @@ public sealed class InlineImage(
     /// <remarks>
     /// Both dimensions given are used as they are. One given preserves the
     /// intrinsic aspect ratio. Neither given converts the intrinsic pixels at
-    /// <see cref="PixelsPerInch"/>. False means the answer needed an intrinsic
-    /// size the resource does not have — the unplaceable case, which a caller
-    /// reports rather than papering over with a default.
+    /// <see cref="PixelsPerInch"/>. False means the intrinsic size is missing
+    /// or the inferred extent cannot be represented as a positive finite value.
     /// </remarks>
     public bool TryGetDisplaySize(out double width, out double height)
     {
@@ -544,21 +543,19 @@ public sealed class InlineImage(
         if (intrinsicWidth <= 0 || intrinsicHeight <= 0)
             return false;
 
-        switch (Width, Height)
+        (double resolvedWidth, double resolvedHeight) = (Width, Height) switch
         {
-            case (double given, null):
-                width = given;
-                height = given * intrinsicHeight / intrinsicWidth;
-                return true;
-            case (null, double given):
-                height = given;
-                width = given * intrinsicWidth / intrinsicHeight;
-                return true;
-            default:
-                width = intrinsicWidth;
-                height = intrinsicHeight;
-                return true;
-        }
+            (double given, null) => (given, given * (intrinsicHeight / intrinsicWidth)),
+            (null, double given) => (given * (intrinsicWidth / intrinsicHeight), given),
+            _ => (intrinsicWidth, intrinsicHeight),
+        };
+        if (resolvedWidth <= 0 || !double.IsFinite(resolvedWidth) ||
+            resolvedHeight <= 0 || !double.IsFinite(resolvedHeight))
+            return false;
+
+        width = resolvedWidth;
+        height = resolvedHeight;
+        return true;
     }
 
     /// <summary>Returns the same image drawn at a different size.</summary>

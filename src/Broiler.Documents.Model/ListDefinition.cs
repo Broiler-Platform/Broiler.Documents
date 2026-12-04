@@ -254,12 +254,13 @@ public sealed class ListDefinition
         for (int i = 0; i < MaxLevels; i++)
             _levels[i] = levels is not null && i < levels.Count && levels[i] is ListLevel level ? level : ListLevel.DecimalAt(i);
 
+        Levels = Array.AsReadOnly(_levels);
         Name = string.IsNullOrWhiteSpace(name) ? null : name;
         CounterGroup = this;
     }
 
     /// <summary>All <see cref="MaxLevels"/> levels; a level the source left out is decimal.</summary>
-    public IReadOnlyList<ListLevel> Levels => _levels;
+    public IReadOnlyList<ListLevel> Levels { get; }
 
     /// <summary>The name the source gave the list, if any: a list style's name, or a DOCX abstract numbering's.</summary>
     public string? Name { get; }

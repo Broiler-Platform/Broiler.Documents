@@ -19,12 +19,9 @@ namespace Broiler.Documents.Resources;
 /// cannot hand itself a permission. What it gets back is an id and a yes or no.
 /// </para>
 /// <para>
-/// <strong>One question per payload.</strong> Two occurrences of the same picture
-/// — the same bytes, the same form, the same size — are one resource, admitted
-/// once and given one id. That is not only an optimization: asking a policy twice
-/// about identical bytes invites two different answers inside one document, and
-/// a document where the same picture is permitted in one place and denied in
-/// another is not a document anyone can reason about.
+/// A repeated admission of the same payload and request context returns the
+/// same decision and id. Provenance, disposition, name, and source format
+/// can affect the decision even when the payload matches.
 /// </para>
 /// <para>
 /// Namespaces are unique per builder, so ids minted here match nothing minted
@@ -38,8 +35,15 @@ public sealed class DocumentConversionContextBuilder
 
     private readonly DocumentResourcePolicy _policy;
     private readonly Dictionary<DocumentResourceId, DocumentResourceEntry> _entries = [];
-    private readonly Dictionary<DocumentResourceBinding, DocumentResourceId> _byPayload = [];
+    private readonly Dictionary<AdmissionKey, DocumentResourceEntry> _admissions = [];
     private int _nextLocalId = 1;
+
+    private readonly record struct AdmissionKey(
+        DocumentResourceBinding Binding,
+        DocumentResourceProvenance Provenance,
+        DocumentResourceDisposition Disposition,
+        string? Name,
+        string? SourceFormat);
 
     /// <summary>Initializes a new instance of <see cref="DocumentConversionContextBuilder"/>.</summary>
     /// <param name="policy">The resource policy to evaluate during conversion.</param>
@@ -65,9 +69,8 @@ public sealed class DocumentConversionContextBuilder
     /// image in the document to admit one.
     /// </para>
     /// <para>
-    /// Distinct from <see cref="Rekey"/>, which is for a resource crossing
-    /// <em>into</em> a different conversion and must be decided on afresh. Here
-    /// the conversion is the same one; there it is not.
+    /// Existing entries keep their decisions for resources already bound to
+    /// those ids. New admissions are decided under the supplied policy.
     /// </para>
     /// </remarks>
     public static DocumentConversionContextBuilder Continuing(DocumentConversionContext context, DocumentResourcePolicy policy)
@@ -78,7 +81,6 @@ public sealed class DocumentConversionContextBuilder
         foreach (DocumentResourceEntry entry in context.Entries)
         {
             builder._entries[entry.Id] = entry;
-            builder._byPayload[entry.Binding] = entry.Id;
 
             // Keep minting past every id already in use, so a continued context
             // never hands a new resource the name of an existing one.
@@ -103,7 +105,10 @@ public sealed class DocumentConversionContextBuilder
     /// worth keeping: it is what lets a write report that a picture was dropped
     /// because the read policy refused it, rather than because it went missing.
     /// </remarks>
-    public DocumentResourceEntry Admit(DocumentResourceRequest request)
+    public DocumentResourceEntry Admit(DocumentResourceRequest request) =>
+        DecideAndRecord(request, reuseAdmission: true);
+
+    private DocumentResourceEntry DecideAndRecord(DocumentResourceRequest request, bool reuseAdmission)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -120,8 +125,9 @@ public sealed class DocumentConversionContextBuilder
                 nameof(request)),
         };
 
-        if (_byPayload.TryGetValue(binding, out DocumentResourceId existing))
-            return _entries[existing];
+        var key = new AdmissionKey(binding, request.Provenance, request.Disposition, request.Name, request.SourceFormat);
+        if (reuseAdmission && _admissions.TryGetValue(key, out DocumentResourceEntry? existing))
+            return existing;
 
         DocumentResourceDecision decision = _policy.Decide(request)
             ?? DocumentResourceDecision.Denied("The resource policy returned no decision.");
@@ -138,7 +144,8 @@ public sealed class DocumentConversionContextBuilder
             decision.Obligations);
 
         _entries[id] = entry;
-        _byPayload[binding] = id;
+        if (reuseAdmission)
+            _admissions.Add(key, entry);
         return entry;
     }
 
@@ -200,7 +207,8 @@ public sealed class DocumentConversionContextBuilder
     /// and the only thing an id from another context could contribute here is a
     /// false sense that a decision was already made.
     /// </remarks>
-    public DocumentResourceEntry Rekey(DocumentResourceRequest request) => Admit(request);
+    public DocumentResourceEntry Rekey(DocumentResourceRequest request) =>
+        DecideAndRecord(request, reuseAdmission: false);
 
     /// <summary>Closes the builder into the context a caller receives.</summary>
     public DocumentConversionContext Build() =>

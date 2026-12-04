@@ -49,6 +49,15 @@ public sealed class FormatCodeEditIntentTests
     }
 
     [Fact]
+    public void Link_Validation_Rejects_Unpaired_Surrogates()
+    {
+        RichTextDocument document = RichTextDocument.FromPlainText("link");
+        string malformedHref = string.Concat("https://example.test/", '\uD800');
+
+        Assert.Equal("FCEDIT022", Validate(document, malformedHref).ErrorCode);
+    }
+
+    [Fact]
     public void Invalid_Metrics_And_Document_Limits_Are_Rejected()
     {
         RichTextDocument document = RichTextDocument.FromPlainText("x");

@@ -118,6 +118,19 @@ public sealed class UnicodeBoundaryClassifierTests
     }
 
     [Fact]
+    public void Isolated_Surrogates_Are_Replacement_Scalars_Without_Shifting_Source_Offsets()
+    {
+        const string text = "a\uD800b\uDC00\U0001F7E5\uD800";
+        var clusters = UnicodeBoundaryClassifier.GetGraphemeClusters(text);
+        Assert.Equal([0, 1, 2, 3, 4, 6], clusters.Select(cluster => cluster.Offset));
+        Assert.Equal([0x61, 0xFFFD, 0x62, 0xFFFD, 0x1F7E5, 0xFFFD],
+            clusters.Select(cluster => cluster.FirstCodePoint));
+        Assert.Equal(6, UnicodeBoundaryClassifier.ClassifyBoundaries(text).Count);
+        Assert.False(ScriptSupportStatus.ContainsUnsupportedScript(text));
+        Assert.True(ScriptSupportStatus.ContainsUnsupportedScript(text + "\u0905"));
+    }
+
+    [Fact]
     public void CjkIdeographs_ProvideBreakOpportunities_ExceptAroundPunctuation()
     {
         // 漢字、日本語

@@ -41,12 +41,13 @@ public sealed class DocumentSpoolingTests : IDisposable
     }
 
     /// <summary>A forward-only, non-seekable stream simulating a pipe or network socket.</summary>
-    private sealed class ForwardOnlyStream(byte[] data) : Stream
+    private sealed class ForwardOnlyStream(byte[] data, int failAfterBytes = int.MaxValue) : Stream
     {
         private readonly MemoryStream _inner = new(data);
 
         public int TotalBytesRead { get; private set; }
-        public bool IsDisposed { get; private set; }
+        public int DisposeCount { get; private set; }
+        public bool IsDisposed => DisposeCount > 0;
 
         public override bool CanRead => !IsDisposed;
         public override bool CanSeek => false;
@@ -61,7 +62,7 @@ public sealed class DocumentSpoolingTests : IDisposable
 
         public override int Read(byte[] buffer, int offset, int count)
         {
-            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            CheckRead();
             int read = _inner.Read(buffer, offset, count);
             TotalBytesRead += read;
             return read;
@@ -69,10 +70,17 @@ public sealed class DocumentSpoolingTests : IDisposable
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            CheckRead();
             int read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
             TotalBytesRead += read;
             return read;
+        }
+
+        private void CheckRead()
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            if (TotalBytesRead >= failAfterBytes)
+                throw new IOException("Test input stopped.");
         }
 
         public override void Flush() => throw new NotSupportedException();
@@ -84,7 +92,7 @@ public sealed class DocumentSpoolingTests : IDisposable
         {
             if (disposing)
             {
-                IsDisposed = true;
+                DisposeCount++;
                 _inner.Dispose();
             }
             base.Dispose(disposing);
@@ -112,6 +120,34 @@ public sealed class DocumentSpoolingTests : IDisposable
         Assert.Equal(4096, policy.MemoryThresholdBytes);
         Assert.Equal(DocumentSpoolPolicy.DefaultFilePrefix, policy.FilePrefix);
         Assert.True(policy.DeleteOnDispose);
+    }
+
+    [Fact]
+    public void Policy_Resolves_The_Directory_Once_And_Accepts_A_Literal_Prefix()
+    {
+        var policy = new DocumentSpoolPolicy(Path.Combine(_spoolDir, "."), memoryThresholdBytes: 0,
+            filePrefix: "conversion-");
+        using var source = new ForwardOnlyStream(GenerateBytes(8));
+        using DocumentInput input = DocumentInput.SpoolFromStream(source, policy);
+        using Stream replay = input.OpenStream();
+
+        Assert.Equal(_spoolDir, policy.DirectoryPath);
+        string file = Assert.Single(Directory.GetFiles(_spoolDir, "conversion-*.spool"));
+        if (!OperatingSystem.IsWindows())
+        {
+            UnixFileMode mode = File.GetUnixFileMode(file);
+            Assert.Equal(UnixFileMode.None, mode & ~(UnixFileMode.UserRead | UnixFileMode.UserWrite));
+        }
+    }
+
+    [Theory]
+    [InlineData("reports/")]
+    [InlineData("reports\\")]
+    [InlineData("reports*")]
+    [InlineData("reports?")]
+    public void Policy_Rejects_Prefixes_That_Are_Not_Literal_File_Names(string prefix)
+    {
+        Assert.Throws<ArgumentException>("filePrefix", () => new DocumentSpoolPolicy(_spoolDir, filePrefix: prefix));
     }
 
     [Fact]
@@ -343,6 +379,75 @@ public sealed class DocumentSpoolingTests : IDisposable
 
         ReadOnlyMemory<byte> materialized = await input.MaterializeAsync(20000, TestContext.Current.CancellationToken);
         Assert.Equal(payload, materialized.ToArray());
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 1024)]
+    [InlineData(true, 1024)]
+    public async Task Initial_Materialization_Stops_At_Its_Read_Limit(bool asyncRead, int memoryThreshold)
+    {
+        var policy = new DocumentSpoolPolicy(_spoolDir, maxSpoolBytes: 4096, memoryThresholdBytes: memoryThreshold);
+        using var source = new ForwardOnlyStream(GenerateBytes(1024));
+        using DocumentInput input = DocumentInput.SpoolFromStream(source, policy);
+        Assert.Equal(10, input.Peek(10).Length);
+
+        if (asyncRead)
+            await Assert.ThrowsAsync<DocumentException>(() =>
+                input.MaterializeAsync(20, TestContext.Current.CancellationToken).AsTask());
+        else
+            Assert.Throws<DocumentException>(() => input.Materialize(20));
+
+        Assert.Equal(21, source.TotalBytesRead);
+        Assert.Throws<InvalidOperationException>(input.OpenStream);
+        Assert.Throws<InvalidOperationException>(() => input.Peek(1));
+        Assert.Empty(Directory.GetFiles(_spoolDir));
+    }
+
+    [Fact]
+    public void A_Lazy_Spool_With_An_IO_Failure_Rejects_Retry()
+    {
+        var policy = new DocumentSpoolPolicy(_spoolDir, memoryThresholdBytes: 0);
+        using var source = new ForwardOnlyStream(GenerateBytes(16), failAfterBytes: 4);
+        using DocumentInput input = DocumentInput.SpoolFromStream(source, policy);
+        Assert.Equal(4, input.Peek(4).Length);
+
+        IOException failure = Assert.Throws<IOException>(input.OpenStream);
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(input.OpenStream).InnerException);
+        Assert.Equal(4, source.TotalBytesRead);
+        Assert.Empty(Directory.GetFiles(_spoolDir));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_Eager_Spool_Failure_Disposes_Only_An_Owned_Source(bool leaveOpen)
+    {
+        var policy = new DocumentSpoolPolicy(_spoolDir, memoryThresholdBytes: 0);
+        using var source = new ForwardOnlyStream(GenerateBytes(4), failAfterBytes: 4);
+
+        await Assert.ThrowsAsync<IOException>(() => DocumentInput.SpoolFromStreamAsync(
+            source, policy, leaveOpen, TestContext.Current.CancellationToken));
+
+        Assert.Equal(leaveOpen ? 0 : 1, source.DisposeCount);
+        Assert.Empty(Directory.GetFiles(_spoolDir));
+    }
+
+    [Fact]
+    public async Task Cancelling_An_Eager_Spool_Disposes_An_Owned_Source()
+    {
+        var policy = new DocumentSpoolPolicy(_spoolDir, memoryThresholdBytes: 0);
+        using var source = new ForwardOnlyStream(GenerateBytes(8));
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        await cancellation.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            DocumentInput.SpoolFromStreamAsync(source, policy, leaveOpen: false, cancellation.Token));
+
+        Assert.Equal(1, source.DisposeCount);
+        Assert.Equal(0, source.TotalBytesRead);
+        Assert.Empty(Directory.GetFiles(_spoolDir));
     }
 
     [Fact]

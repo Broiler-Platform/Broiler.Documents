@@ -103,6 +103,18 @@ public sealed class DocumentFontEmbeddingTests
     }
 
     [Fact]
+    public void A_Font_Resource_Keeps_Its_Own_Snapshot_Of_The_Program()
+    {
+        byte[] source = [1, 2, 3, 4];
+        var font = new DocumentFontResource(source.AsMemory(1, 2), "Example", BFontEmbeddingRights.Unknown);
+
+        source[1] = 9;
+        source[2] = 8;
+
+        Assert.Equal(new byte[] { 2, 3 }, font.Program.ToArray());
+    }
+
+    [Fact]
     public void Swapping_The_Program_For_Another_Of_The_Same_Family_Fails_The_Check()
     {
         // What binding the declaration into the entry is for. Approving a

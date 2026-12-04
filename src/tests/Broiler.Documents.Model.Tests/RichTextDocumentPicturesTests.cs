@@ -77,7 +77,8 @@ public sealed class RichTextDocumentPicturesTests
         DocumentShape mappedShape = Assert.Single(mapped.Shapes);
         Assert.Same(mappedShape, Assert.Single(mapped.RunningContent.HeaderShapes(PageSelection.Even)));
         Assert.Equal(shape.WrapMargins, mappedShape.WrapMargins);
-        Assert.Same(polygon, mappedShape.WrapPolygon);
+        Assert.Equal(polygon, mappedShape.WrapPolygon);
+        Assert.Same(shape.WrapPolygon, mappedShape.WrapPolygon);
         Assert.Equal(shape.RotationRadians, mappedShape.RotationRadians);
         Assert.Equal(shape.OffsetFromBandParagraph, mappedShape.OffsetFromBandParagraph);
         Assert.True(mappedShape.IsTextFrame);
@@ -94,6 +95,25 @@ public sealed class RichTextDocumentPicturesTests
         Assert.Same(original, document.Paragraphs[0].StyleAt(0).Image);
         Assert.Same(original, shape.Image);
         Assert.Same(note, Assert.Single(document.Notes));
+    }
+
+    [Fact]
+    public void Shape_Contours_Snapshot_Caller_Collections_And_Share_Them_In_Placement_Copies()
+    {
+        var wrap = new List<(double X, double Y)> { (0, 0), (1, 0), (1, 1) };
+        var outline = new List<(double X, double Y)> { (0, 0), (0, 1), (1, 1) };
+        var outer = new List<IReadOnlyList<(double X, double Y)>> { outline };
+        var shape = new DocumentShape(0, 0, 0, 20, 20) { WrapPolygon = wrap, OutlinePaths = outer };
+
+        var placed = shape.WithPlacement(1, 2, 3, 0, false, ShapeWrap.None, 0);
+        wrap.Clear();
+        outline.Clear();
+        outer.Clear();
+
+        Assert.Equal(3, shape.WrapPolygon!.Count);
+        Assert.Equal(3, Assert.Single(shape.OutlinePaths!).Count);
+        Assert.Same(shape.WrapPolygon, placed.WrapPolygon);
+        Assert.Same(shape.OutlinePaths, placed.OutlinePaths);
     }
 
     [Fact]

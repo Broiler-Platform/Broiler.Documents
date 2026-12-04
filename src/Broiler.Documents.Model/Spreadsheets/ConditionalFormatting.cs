@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using Broiler.Graphics.Color;
 
 namespace Broiler.Documents.Model.Spreadsheets;
@@ -79,4 +80,17 @@ public sealed record ConditionalFormatRule(
 /// </summary>
 public sealed record ConditionalFormat(
     IReadOnlyList<CellRangeAddress> Ranges,
-    IReadOnlyList<ConditionalFormatRule> Rules);
+    IReadOnlyList<ConditionalFormatRule> Rules)
+{
+    public IReadOnlyList<CellRangeAddress> Ranges
+    {
+        get;
+        init => field = ImmutableArray.CreateRange(value);
+    } = ImmutableArray.CreateRange(Ranges);
+
+    public IReadOnlyList<ConditionalFormatRule> Rules
+    {
+        get;
+        init => field = ImmutableArray.CreateRange(value);
+    } = ImmutableArray.CreateRange(Rules);
+}

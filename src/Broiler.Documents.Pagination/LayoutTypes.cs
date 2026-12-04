@@ -2,6 +2,7 @@ using Broiler.Documents.Model.Fonts;
 using Broiler.Documents.Model.Pagination;
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using Broiler.Documents.Model;
 using Broiler.Graphics.Color;
@@ -137,14 +138,15 @@ public sealed class LayoutLine : IPaginatedLineArtifact
     internal LayoutLine(List<LayoutPiece> pieces, double top, double height, double baseline, int paragraphIndex)
     {
         _pieces = pieces;
+        Pieces = pieces.AsReadOnly();
         Top = top;
         Height = height;
         Baseline = baseline;
         ParagraphIndex = paragraphIndex;
     }
 
-    public IReadOnlyList<LayoutPiece> Pieces => _pieces;
-    IReadOnlyList<IPaginatedPieceArtifact> IPaginatedLineArtifact.Pieces => _pieces;
+    public IReadOnlyList<LayoutPiece> Pieces { get; }
+    IReadOnlyList<IPaginatedPieceArtifact> IPaginatedLineArtifact.Pieces => Pieces;
     double IPaginatedLineArtifact.Baseline => Top + Baseline;
 
     /// <summary>Distance from the page's top edge to the line box, in points.</summary>
@@ -255,6 +257,8 @@ public sealed class LayoutLine : IPaginatedLineArtifact
     /// <summary>Adds a piece drawn on the line after the ones it was laid out with.</summary>
     internal void AddPiece(LayoutPiece piece) => _pieces.Add(piece);
 
+    internal void InsertPiece(int index, LayoutPiece piece) => _pieces.Insert(index, piece);
+
     internal void Shift(double dx)
     {
         if (dx == 0)
@@ -286,11 +290,11 @@ public sealed class LayoutShape : IPaginatedShapeArtifact
         Bounds = bounds;
         Fill = fill;
         Outline = outline;
-        Lines = lines;
+        Lines = ImmutableArray.CreateRange(lines);
         Image = image;
         BehindText = behindText;
         ZOrder = zOrder;
-        Cells = cells ?? [];
+        Cells = cells is null ? [] : ImmutableArray.CreateRange(cells);
         Geometry = geometry;
         OutlineWidth = outlineWidth;
     }
@@ -395,8 +399,8 @@ public sealed class LayoutFloatingTable(
     bool allowOverlap)
 {
     public BRect Bounds { get; } = bounds;
-    public IReadOnlyList<LayoutCell> Cells { get; } = cells;
-    public IReadOnlyList<LayoutLine> Lines { get; } = lines;
+    public IReadOnlyList<LayoutCell> Cells { get; } = ImmutableArray.CreateRange(cells);
+    public IReadOnlyList<LayoutLine> Lines { get; } = ImmutableArray.CreateRange(lines);
     public int ZOrder { get; } = zOrder;
     public bool BehindText { get; } = behindText;
     public bool AllowOverlap { get; } = allowOverlap;
@@ -405,14 +409,15 @@ public sealed class LayoutFloatingTable(
 public sealed class LayoutPage : IPaginatedPageArtifact
 {
     /// <summary>Vertical rules between text columns, in page coordinates.</summary>
-    public IReadOnlyList<BRect> ColumnSeparators { get; internal init; } = [];
+    public IReadOnlyList<BRect> ColumnSeparators
+    {
+        get;
+        internal init => field = ImmutableArray.CreateRange(value);
+    } = [];
 
     internal CellBorders PageBorders { get; init; }
     internal TableCellPadding PageBorderInsets { get; init; }
 
-    private readonly List<LayoutLine> _lines;
-    private readonly List<LayoutShape> _shapes;
-    private readonly List<LayoutCell> _cells;
 
     internal LayoutPage(int number, double widthPoints, double heightPoints,
         List<LayoutLine> lines, List<LayoutShape>? shapes = null, List<LayoutCell>? cells = null,
@@ -426,20 +431,22 @@ public sealed class LayoutPage : IPaginatedPageArtifact
         BackgroundBounds = backgroundBounds ?? new BRect(0, 0, widthPoints, heightPoints);
         WidthPoints = widthPoints;
         HeightPoints = heightPoints;
-        _lines = lines;
-        _shapes = shapes ?? [];
-        _cells = cells ?? [];
-        FloatingTables = floatingTables ?? [];
-        InlineLines = inlineLines ?? lines;
-        InlineCells = inlineCells ?? cells ?? [];
+        Lines = lines.AsReadOnly();
+        Shapes = shapes is null ? [] : shapes.AsReadOnly();
+        Cells = cells is null ? [] : cells.AsReadOnly();
+        FloatingTables = floatingTables is null ? [] : ImmutableArray.CreateRange(floatingTables);
+        InlineLines = inlineLines is null || ReferenceEquals(inlineLines, lines)
+            ? Lines : ImmutableArray.CreateRange(inlineLines);
+        InlineCells = inlineCells is null || ReferenceEquals(inlineCells, cells)
+            ? Cells : ImmutableArray.CreateRange(inlineCells);
     }
 
     /// <summary>The floating shapes on this page, drawn under its text.</summary>
-    public IReadOnlyList<LayoutShape> Shapes => _shapes;
-    IReadOnlyList<IPaginatedShapeArtifact> IPaginatedPageArtifact.Shapes => _shapes;
+    public IReadOnlyList<LayoutShape> Shapes { get; }
+    IReadOnlyList<IPaginatedShapeArtifact> IPaginatedPageArtifact.Shapes => Shapes;
 
     /// <summary>The table cells on this page, drawn under its text.</summary>
-    public IReadOnlyList<LayoutCell> Cells => _cells;
+    public IReadOnlyList<LayoutCell> Cells { get; }
 
     /// <summary>
     /// What the whole page is painted with before anything on it, or null for
@@ -462,13 +469,22 @@ public sealed class LayoutPage : IPaginatedPageArtifact
 
     public double HeightPoints { get; }
 
-    public IReadOnlyList<LayoutLine> Lines => _lines;
-    public IReadOnlyList<LayoutLine> HeaderLines { get; internal init; } = [];
-    public IReadOnlyList<LayoutLine> FooterLines { get; internal init; } = [];
+    public IReadOnlyList<LayoutLine> Lines { get; }
+    public IReadOnlyList<LayoutLine> HeaderLines
+    {
+        get;
+        internal init => field = ImmutableArray.CreateRange(value);
+    } = [];
+
+    public IReadOnlyList<LayoutLine> FooterLines
+    {
+        get;
+        internal init => field = ImmutableArray.CreateRange(value);
+    } = [];
     public RunningContent? RunningContentSource { get; internal init; }
     public PageSelection HeaderSelection { get; internal init; }
     public PageSelection FooterSelection { get; internal init; }
-    IReadOnlyList<IPaginatedLineArtifact> IPaginatedPageArtifact.Lines => _lines;
+    IReadOnlyList<IPaginatedLineArtifact> IPaginatedPageArtifact.Lines => Lines;
 
     public IReadOnlyList<LayoutFloatingTable> FloatingTables { get; }
 
@@ -482,7 +498,7 @@ public sealed class LayoutResult : IPaginatedDocumentArtifact
     internal LayoutResult(IReadOnlyList<LayoutPage> pages, DocumentPageBox setup, LayoutSettings settings, 
         IReadOnlyList<string> notes, bool truncated)
     {
-        Pages = pages;
+        Pages = ImmutableArray.CreateRange(pages);
         Setup = setup;
         Settings = settings;
         Notes = new ReadOnlyCollection<string>([.. notes]);

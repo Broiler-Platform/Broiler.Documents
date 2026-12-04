@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Text;
 
 namespace Broiler.Documents.Model.Text;
 
@@ -38,8 +39,10 @@ public readonly record struct GraphemeCluster : IEquatable<GraphemeCluster>
         }
     }
 
-    /// <summary>The first Unicode scalar value of the cluster.</summary>
-    public int FirstCodePoint => char.ConvertToUtf32(Text, 0);
+    /// <summary>The first scalar value, replacing an isolated surrogate with U+FFFD.</summary>
+    public int FirstCodePoint => Rune.TryGetRuneAt(Text, 0, out Rune scalar)
+        ? scalar.Value
+        : Rune.ReplacementChar.Value;
 
     public override string ToString() =>
         string.Format(CultureInfo.InvariantCulture, "GraphemeCluster(Offset={0}, Length={1}, Text='{2}')", Offset, Length, Text);

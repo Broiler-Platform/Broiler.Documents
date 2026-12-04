@@ -121,6 +121,8 @@ public static class DisplayListBridge
 
         int clipCount = 0;
         int transformCount = 0;
+        long suppressedClips = 0;
+        long suppressedTransforms = 0;
 
         foreach (var item in items)
         {
@@ -155,6 +157,7 @@ public static class DisplayListBridge
                 {
                     if (clipCount >= DisplayListInventory.MaxClipDepth)
                     {
+                        suppressedClips++;
                         sink.Warning("CLIP_DEPTH_EXCEEDED", $"Clip stack depth exceeded maximum limit ({DisplayListInventory.MaxClipDepth}). Clip ignored.", "ClipItem");
                         break;
                     }
@@ -168,6 +171,11 @@ public static class DisplayListBridge
 
                 case BridgedRestoreClip:
                 {
+                    if (suppressedClips > 0)
+                    {
+                        suppressedClips--;
+                        break;
+                    }
                     if (clipCount <= 0)
                     {
                         sink.Warning("CLIP_UNDERFLOW", "Attempted to pop clip from empty clip stack.", "RestoreItem");
@@ -184,6 +192,7 @@ public static class DisplayListBridge
                 {
                     if (transformCount >= DisplayListInventory.MaxTransformDepth)
                     {
+                        suppressedTransforms++;
                         sink.Warning("TRANSFORM_DEPTH_EXCEEDED", $"Transform stack depth exceeded limit ({DisplayListInventory.MaxTransformDepth}). Transform ignored.", "TransformItem");
                         break;
                     }
@@ -205,6 +214,11 @@ public static class DisplayListBridge
 
                 case BridgedRestoreTransform:
                 {
+                    if (suppressedTransforms > 0)
+                    {
+                        suppressedTransforms--;
+                        break;
+                    }
                     if (transformCount <= 0)
                     {
                         sink.Warning("TRANSFORM_UNDERFLOW", "Attempted to pop transform from empty transform stack.", "RestoreTransformItem");
@@ -408,7 +422,7 @@ public static class DisplayListBridge
         if (polygon.Points.Count < 3)
             return;
 
-        // Triangulate simple polygon as triangle fan from vertex 0
+        // A fan gives exact coverage for convex polygons. Concave fills are approximate.
         if (!polygon.Fill.IsEmpty)
         {
             var p0 = CssPointsBridge.PointToPoints(polygon.Points[0].X, polygon.Points[0].Y);

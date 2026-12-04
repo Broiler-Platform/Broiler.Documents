@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Text;
 
 namespace Broiler.Documents.Model;
 
@@ -17,7 +18,7 @@ public sealed class RichTextParagraph
     {
         Text = text;
         Style = style;
-        Runs = runs;
+        Runs = runs is StyleRun[] array ? Array.AsReadOnly(array) : runs;
         MarkStyle = markStyle;
     }
 
@@ -183,6 +184,59 @@ public sealed class RichTextParagraph
             SoftPageMarkerOffsets = [.. Style.SoftPageMarkerOffsets.Select(marker => marker <= start ? marker : Math.Max(start, marker - length))],
         };
         return new RichTextParagraph(Text.Remove(start, length), styleAfterRemove, Normalize(runs), MarkStyle);
+    }
+
+    internal RichTextParagraph WithoutDeletedRuns()
+    {
+        if (!Runs.Any(run => run.Style.Revision?.IsDeletion == true))
+            return this;
+
+        var text = new StringBuilder();
+        var runs = new List<StyleRun>();
+        List<(int Start, int End, int RemovedBefore)>? deletions =
+            Style.SoftPageMarkerOffsets.IsDefaultOrEmpty ? null : [];
+        int offset = 0;
+        foreach (StyleRun run in Runs)
+        {
+            if (run.Style.Revision?.IsDeletion == true)
+            {
+                deletions?.Add((offset, offset + run.Length, offset - text.Length));
+            }
+            else
+            {
+                text.Append(Text, offset, run.Length);
+                runs.Add(run);
+            }
+
+            offset += run.Length;
+        }
+
+        ParagraphStyle style = deletions is null ? Style : Style with
+        {
+            SoftPageMarkerOffsets = [.. Style.SoftPageMarkerOffsets.Select(RebaseMarker)],
+        };
+        return new RichTextParagraph(text.ToString(), style, Normalize(runs), MarkStyle);
+
+        int RebaseMarker(int marker)
+        {
+            // Search the last deletion that started before this marker.
+            int low = 0;
+            int high = deletions!.Count;
+            while (low < high)
+            {
+                int middle = low + (high - low) / 2;
+                if (deletions[middle].Start < marker)
+                    low = middle + 1;
+                else
+                    high = middle;
+            }
+
+            if (low == 0)
+                return marker;
+
+            var deletion = deletions[low - 1];
+            return marker - deletion.RemovedBefore - (Math.Min(marker, deletion.End) - deletion.Start);
+        }
     }
 
     public RichTextParagraph ApplyInlineStyle(int start, int length, InlineStyleDelta delta)

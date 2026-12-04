@@ -14,7 +14,9 @@ namespace Broiler.Documents;
 /// <see cref="Path.GetTempPath"/> or an unmanaged temporary location with no
 /// agreed privacy, retention, or quota rules. Spooling is strictly opt-in and
 /// requires the host application to explicitly provision this policy with a
-/// designated directory and quotas.
+/// designated directory and quotas. Only trusted principals should be able
+/// to write to that directory. Use a distinct prefix for each policy whose
+/// files must be kept separate during orphan cleanup.
 /// </para>
 /// <para>
 /// <strong>Memory threshold.</strong> Sources whose size does not exceed
@@ -48,7 +50,8 @@ public sealed class DocumentSpoolPolicy
     /// Defaults to <see cref="DefaultMemoryThresholdBytes"/> (64 KB). Setting 0 forces immediate disk spooling.
     /// </param>
     /// <param name="filePrefix">
-    /// Prefix for spool filenames in <paramref name="directoryPath"/>. Defaults to <see cref="DefaultFilePrefix"/>.
+    /// A filename prefix without directory separators or wildcard characters.
+    /// Defaults to <see cref="DefaultFilePrefix"/>.
     /// </param>
     /// <param name="deleteOnDispose">
     /// When true (the default), the temporary spool file is deleted when the <see cref="DocumentInput"/> is disposed.
@@ -64,6 +67,7 @@ public sealed class DocumentSpoolPolicy
         bool deleteOnDispose = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
+        directoryPath = Path.GetFullPath(directoryPath);
         if (!Directory.Exists(directoryPath))
             throw new DirectoryNotFoundException($"The spool directory does not exist: '{directoryPath}'. An explicit host directory is required.");
 
@@ -74,6 +78,10 @@ public sealed class DocumentSpoolPolicy
         MaxSpoolBytes = maxSpoolBytes;
         MemoryThresholdBytes = memoryThresholdBytes;
         FilePrefix = string.IsNullOrWhiteSpace(filePrefix) ? DefaultFilePrefix : filePrefix;
+        if (FilePrefix.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            FilePrefix.AsSpan().ContainsAny(@"/\:*?"))
+            throw new ArgumentException("The spool file prefix must be a plain filename prefix.", nameof(filePrefix));
+
         DeleteOnDispose = deleteOnDispose;
     }
 

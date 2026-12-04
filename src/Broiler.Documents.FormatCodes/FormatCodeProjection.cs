@@ -47,9 +47,14 @@ public sealed class FormatCodeProjection
         FormatCodeCaret? selected = null;
         int selectedOffset = affinity == FormatCodeBoundaryAffinity.Before ? int.MaxValue : int.MinValue;
 
-        for (int i = 0; i < _tokens.Count; i++)
+        // Canonical tokens are emitted in source order. Search for the first
+        // token that can meet the position, then visit all coincident boundaries.
+        for (int i = FirstTokenEndingAtOrAfter(position); i < _tokens.Count; i++)
         {
             FormatCodeToken token = _tokens[i];
+            if (token.SourceBefore > position)
+                break;
+
             AddCandidateIfEqual(token.SourceBefore, new FormatCodeCaret(i, 0, FormatCodeBoundaryAffinity.Before));
             AddCandidateIfEqual(token.SourceAfter, new FormatCodeCaret(i, token.ProjectedLength, FormatCodeBoundaryAffinity.After));
 
@@ -156,6 +161,21 @@ public sealed class FormatCodeProjection
         if (caret.OffsetWithinToken < 0 || caret.OffsetWithinToken > token.ProjectedLength)
             throw new ArgumentOutOfRangeException(nameof(caret));
         return token.ProjectedStart + caret.OffsetWithinToken;
+    }
+
+    private int FirstTokenEndingAtOrAfter(RichTextPosition position)
+    {
+        int low = 0;
+        int high = _tokens.Count;
+        while (low < high)
+        {
+            int middle = low + ((high - low) / 2);
+            if (_tokens[middle].SourceAfter < position)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+        return low;
     }
 
     private int FindToken(int projectedOffset)

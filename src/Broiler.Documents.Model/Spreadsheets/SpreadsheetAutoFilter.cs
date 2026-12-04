@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 
 namespace Broiler.Documents.Model.Spreadsheets;
@@ -18,7 +19,7 @@ public sealed class SpreadsheetAutoFilter
     public SpreadsheetAutoFilter(CellRangeAddress range, IReadOnlyList<SpreadsheetFilterColumn>? columns = null)
     {
         Range = range;
-        Columns = columns ?? [];
+        Columns = columns is null ? ImmutableArray<SpreadsheetFilterColumn>.Empty : ImmutableArray.CreateRange(columns);
     }
 
     /// <summary>Gets the filter criteria for the specified column index, or null if unfiltered.</summary>
@@ -80,7 +81,7 @@ public sealed class SpreadsheetFilterColumn
     public SpreadsheetFilterColumn(int columnIndex, IReadOnlyList<string>? values = null, bool includeBlanks = true)
     {
         ColumnIndex = columnIndex;
-        Values = values ?? [];
+        Values = values is null ? ImmutableArray<string>.Empty : ImmutableArray.CreateRange(values);
         IncludeBlanks = includeBlanks;
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 
 namespace Broiler.Documents.Model;
 
@@ -21,9 +22,19 @@ public sealed class ParagraphTabStops : IReadOnlyList<ParagraphTabStop>, IEquata
     {
         ArgumentNullException.ThrowIfNull(stops);
         _stops = stops.Take(256).Where(stop => double.IsFinite(stop.Position) && stop.Position >= 0 && stop.Position <= 20000)
-            .GroupBy(stop => stop.Position).Select(group => group.Last() with
-            { Leader = string.IsNullOrEmpty(group.Last().Leader) ? null : group.Last().Leader![..1] })
+            .GroupBy(stop => stop.Position).Select(group => group.Last())
+            .Select(stop => stop with { Leader = FirstLeaderScalar(stop.Leader) })
             .OrderBy(stop => stop.Position).ToArray();
+    }
+
+    private static string? FirstLeaderScalar(string? leader)
+    {
+        if (string.IsNullOrEmpty(leader))
+            return null;
+
+        return Rune.TryGetRuneAt(leader, 0, out Rune scalar)
+            ? leader[..scalar.Utf16SequenceLength]
+            : "\uFFFD";
     }
 
     public int Count => _stops.Length;

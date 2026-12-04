@@ -1,4 +1,6 @@
+using Broiler.Graphics.Color;
 using Broiler.Graphics.Imaging;
+using Broiler.Graphics.Text;
 using Broiler.Graphics.RenderList;
 using Broiler.Graphics.Resources;
 
@@ -8,6 +10,25 @@ public sealed class DocumentLayoutSourceGeometryTests
 {
     private static readonly DocumentPageBox Page = new(240, 180, 18, 18, 18, 18);
     private static readonly LayoutSettings Settings = new() { IncludeSourceGeometry = true };
+
+    [Fact]
+    public void Justified_Source_Geometry_Adds_Extra_Advance_Once_Per_Space()
+    {
+        const string text = "a b c";
+        var font = new BFontStyle("sans-serif", 10);
+        double width = BTextMeasurer.MeasureAdvance(text, font);
+        var piece = new LayoutPiece(text, font, BColor.Black, BColor.Empty, false, false,
+            null, null, width, 8, 2)
+        {
+            SourceMap = LayoutSourceMap.Text([0, 1, 2, 3, 4], text.Length, 0, text.Length, text.Length, null, null),
+            SourceExtraSpace = 3,
+        };
+
+        Assert.Equal(5, piece.SourceClusters.Count);
+        Assert.Equal(BTextMeasurer.MeasureAdvance("a ", font) + 3, piece.SourceClusters[1].EndAdvance, precision: 6);
+        Assert.Equal(BTextMeasurer.MeasureAdvance("a b ", font) + 6, piece.SourceClusters[3].EndAdvance, precision: 6);
+        Assert.Equal(width + 6, piece.SourceClusters[4].EndAdvance, precision: 6);
+    }
 
     [Fact]
     public void Renderer_Provides_Directed_Advances_For_Logical_Source_Ranges()

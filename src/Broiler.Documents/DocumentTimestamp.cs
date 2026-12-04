@@ -60,17 +60,18 @@ public static class DocumentTimestamp
     }
 
     /// <summary>
-    /// Renders a timestamp back to W3C-DTF, in the form it arrived in. A
-    /// zone-less value is written zone-less, which the profile permits.
+    /// Renders the timestamp with its fractional seconds and any stated offset.
+    /// A zone-less source stays zone-less when written.
     /// </summary>
     public static string ToW3cdtf(DocumentDate date)
     {
+        const string clock = "yyyy-MM-ddTHH:mm:ss.FFFFFFF";
         if (!date.HasUtcOffset)
-            return date.Value.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+            return date.Value.ToString(clock, CultureInfo.InvariantCulture);
 
         return date.Value.Offset == TimeSpan.Zero
-            ? date.Value.ToString("yyyy-MM-ddTHH:mm:ss'Z'", CultureInfo.InvariantCulture)
-            : date.Value.ToString("yyyy-MM-ddTHH:mm:sszzz", CultureInfo.InvariantCulture);
+            ? date.Value.ToString(clock + "'Z'", CultureInfo.InvariantCulture)
+            : date.Value.ToString(clock + "zzz", CultureInfo.InvariantCulture);
     }
 
     /// <summary>

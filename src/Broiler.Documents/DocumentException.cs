@@ -14,6 +14,8 @@ public class DocumentException : Exception
     /// <param name="message">The error message.</param>
     /// <param name="innerException">The inner exception.</param>
     public DocumentException(string message, Exception innerException) : base(message, innerException) { }
+
+    internal bool IsInputLimit { get; init; }
 }
 
 /// <summary>Thrown when input exceeds a <see cref="DocumentLimits"/> bound.</summary>

@@ -107,11 +107,9 @@ public sealed class ResolvedFontFace
             return 0;
 
         double total = 0;
-        for (int i = 0; i < text.Length;)
+        foreach (var scalar in text.EnumerateRunes())
         {
-            int codepoint = char.ConvertToUtf32(text, i);
-            i += char.IsSurrogatePair(text, i) ? 2 : 1;
-            int advanceFUnits = GetAdvanceFUnits(codepoint);
+            int advanceFUnits = GetAdvanceFUnits(scalar.Value);
             total += FontMetricConversions.DesignUnitsToPoints(advanceFUnits, fontSizePoints, UnitsPerEm);
         }
 

@@ -57,8 +57,8 @@ public enum DocumentDestinationState
     Committed,
 
     /// <summary>
-    /// Bytes reached a caller-owned stream and then the write stopped. The prefix
-    /// is not a valid document and discarding it is the caller's responsibility.
+    /// Bytes reached or may have reached a caller-owned stream before the
+    /// write stopped. The caller must discard any incomplete output.
     /// </summary>
     PartialDestination,
 }

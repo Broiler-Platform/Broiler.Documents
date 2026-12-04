@@ -12,13 +12,22 @@ namespace Broiler.Documents.Model.Fonts;
 /// Provides explicit font resolution, directory scanning with exact name tables,
 /// fallback tracking, and scoped caching.
 /// </summary>
+/// <remarks>
+/// Use one service per operation. Serialize registration, resolution, reporting
+/// and disposal on the same instance. Separate operations can use their own
+/// instances with independent mappings and caches.
+/// </remarks>
 public sealed class DocumentFontService : IOperationFontService
 {
     private static readonly string[] FontExtensions = [".ttf", ".otf", ".ttc", ".otc"];
 
     private readonly Dictionary<string, FaceProgramSet> _explicit = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, FaceProgramSet> _directoryScanned = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<FontFaceKey, (ResolvedFontFace Face, FontResolutionOutcome Outcome)> _cache = new();
+    private readonly ConcurrentDictionary<FontFaceKey, (ResolvedFontFace Face, FontResolutionOutcome Outcome)> _cache =
+        new(EqualityComparer<FontFaceKey>.Create(
+            static (a, b) => a.Bold == b.Bold && a.Italic == b.Italic &&
+                StringComparer.OrdinalIgnoreCase.Equals(a.Family, b.Family),
+            static key => HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(key.Family), key.Bold, key.Italic)));
     private readonly HashSet<string> _unmapped = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _notes = [];
     private readonly List<FontResolutionRecord> _records = [];
@@ -43,7 +52,16 @@ public sealed class DocumentFontService : IOperationFontService
     /// <summary>Sets or updates the host fallback face file.</summary>
     public void SetHostFallback(string? path)
     {
-        _hostFallbackFile = !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? path : null;
+        string? fallback = !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? path : null;
+        if (string.Equals(_hostFallbackFile, fallback, StringComparison.Ordinal))
+            return;
+
+        _hostFallbackFile = fallback;
+        foreach (var entry in _cache)
+        {
+            if (entry.Value.Outcome is FontResolutionOutcome.HostFallback or FontResolutionOutcome.ApproximateModel)
+                _cache.TryRemove(entry.Key, out _);
+        }
     }
 
     /// <summary>Explicitly maps a font file for a family and optional face style.</summary>
@@ -63,6 +81,7 @@ public sealed class DocumentFontService : IOperationFontService
         else
             set.SetIfAbsent(false, false, source);
 
+        InvalidateFamily(family);
         _notes.Add($"mapped {family} (bold={bold}, italic={italic}) to {filePath}");
     }
 
@@ -81,6 +100,7 @@ public sealed class DocumentFontService : IOperationFontService
         else
             set.SetIfAbsent(false, false, source);
 
+        InvalidateFamily(family);
         _notes.Add($"mapped {family} in-memory program ({programBytes.Length} bytes)");
     }
 
@@ -107,6 +127,7 @@ public sealed class DocumentFontService : IOperationFontService
             FaceProgramSet set = GetOrAddDirectory(meta.Family);
             FontProgramSource source = FontProgramSource.FromFile(file, meta);
             set.SetIfAbsent(meta.IsBold, meta.IsItalic, source);
+            InvalidateFamily(meta.Family);
             count++;
 
             // If TTC collection, also index further faces
@@ -117,6 +138,7 @@ public sealed class DocumentFontService : IOperationFontService
                 {
                     FaceProgramSet colSet = GetOrAddDirectory(faceMeta.Family);
                     colSet.SetIfAbsent(faceMeta.IsBold, faceMeta.IsItalic, FontProgramSource.FromFile(file, faceMeta, i));
+                    InvalidateFamily(faceMeta.Family);
                 }
             }
         }
@@ -317,6 +339,15 @@ public sealed class DocumentFontService : IOperationFontService
             IsItalic: italic);
 
         return new ResolvedFontFace(identity, metadata);
+    }
+
+    private void InvalidateFamily(string family)
+    {
+        foreach (var entry in _cache)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(entry.Key.Family, family))
+                _cache.TryRemove(entry.Key, out _);
+        }
     }
 
     private readonly record struct FontFaceKey(string Family, bool Bold, bool Italic);

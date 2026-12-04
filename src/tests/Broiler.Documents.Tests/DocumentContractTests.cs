@@ -14,6 +14,8 @@ public sealed class DocumentContractTests
         }
 
         public int StreamReads { get; private set; }
+        public Action? OnStreamRead { get; init; }
+        public Action? AfterWrite { get; init; }
 
         public override bool CanRead => true;
 
@@ -25,6 +27,7 @@ public sealed class DocumentContractTests
         public override DocumentReadResult Read(Stream source, DocumentReadOptions? options = null)
         {
             StreamReads++;
+            OnStreamRead?.Invoke();
             using var reader = new StreamReader(source);
             return new DocumentReadResult(RichTextDocument.FromPlainText(reader.ReadToEnd()));
         }
@@ -36,6 +39,7 @@ public sealed class DocumentContractTests
         {
             byte[] bytes = System.Text.Encoding.UTF8.GetBytes(document.PlainText);
             destination.Write(bytes);
+            AfterWrite?.Invoke();
             return new DocumentWriteResult(bytes.Length);
         }
     }
@@ -88,18 +92,23 @@ public sealed class DocumentContractTests
     private sealed class ForeignWriteOptions : DocumentWriteOptions;
 
     /// <summary>A codec that never claims anything, so selection can fail honestly.</summary>
-    private sealed class NeverMatchesCodec : DocumentCodec
+    private sealed class NeverMatchesCodec(bool recognized = false) :
+        DocumentCodec(new DocumentFormatDescriptor("NEVER", ["text/never"], [".never"]))
     {
-        public NeverMatchesCodec()
-            : base(new DocumentFormatDescriptor("NEVER", ["text/never"], [".never"]))
-        {
-        }
+        public int Probes { get; private set; }
+        public int ProbeLength { get; private set; }
 
-        public override bool CanRead => true;
+        public override bool CanRead => false;
 
         public override bool CanWrite => false;
 
-        public override DocumentProbeResult Probe(DocumentProbeRequest request) => DocumentProbeResult.NoMatch();
+        public override DocumentProbeResult Probe(DocumentProbeRequest request)
+        {
+            Probes++;
+            ProbeLength = request.Prefix.Length;
+            return recognized ? DocumentProbeResult.Match(DocumentProbeConfidence.Certain, Descriptor.Name)
+                : DocumentProbeResult.NoMatch();
+        }
 
         public override DocumentReadResult Read(Stream source, DocumentReadOptions? options = null) =>
             throw new InvalidOperationException("A codec that never matches must never be asked to read.");
@@ -167,6 +176,50 @@ public sealed class DocumentContractTests
         Assert.Equal(DocumentResultStatus.Rejected, result.Status);
         Assert.Equal(DocumentDestinationState.NotStarted, result.DestinationState);
         Assert.Empty(destination.ToArray());
+    }
+
+    [Theory]
+    [InlineData(0, DocumentDiagnosticCodes.InputUnreadable)]
+    [InlineData(1, DocumentDiagnosticCodes.InputTooLarge)]
+    [InlineData(2, DocumentDiagnosticCodes.InputTooLarge)]
+    public void A_Legacy_Read_Distinguishes_An_Input_Limit_From_Other_Errors(int error, string expectedCode)
+    {
+        using DocumentInput input = DocumentInput.FromBytes(Bytes("source"));
+        var codec = new LegacyCodec
+        {
+            OnStreamRead = () =>
+            {
+                if (error == 2)
+                    input.Materialize(1);
+                else if (error == 1)
+                    throw new DocumentLimitExceededException("Test limit.");
+                else
+                    throw new DocumentException("Test read failure.");
+            }
+        };
+
+        DocumentReadResult result = codec.Read(new DocumentReadRequest(input));
+
+        Assert.Equal(DocumentResultStatus.Rejected, result.Status);
+        Assert.Equal(expectedCode, Assert.Single(result.Diagnostics).Code);
+    }
+
+    [Theory]
+    [InlineData(false, DocumentDestinationState.PartialDestination)]
+    [InlineData(true, DocumentDestinationState.NotStarted)]
+    public void Cancellation_After_A_Legacy_Write_Reports_Possible_Direct_Output(
+        bool staged, DocumentDestinationState expectedState)
+    {
+        var codec = new LegacyCodec { AfterWrite = () => throw new OperationCanceledException() };
+        using var destination = new MemoryStream();
+
+        DocumentWriteResult result = codec.Write(new DocumentWriteRequest(
+            RichTextDocument.FromPlainText("prefix"), destination, isStaged: staged));
+
+        Assert.Equal(DocumentResultStatus.Rejected, result.Status);
+        Assert.Equal(DocumentDiagnosticCodes.Cancelled, Assert.Single(result.Diagnostics).Code);
+        Assert.Equal(expectedState, result.DestinationState);
+        Assert.Equal(Bytes("prefix"), destination.ToArray());
     }
 
     [Fact]
@@ -341,6 +394,54 @@ public sealed class DocumentContractTests
         Assert.Equal("async selection", selection.Result.Document.PlainText);
     }
 
+    [Theory]
+    [InlineData(false, DocumentDiagnosticCodes.InputUnreadable)]
+    [InlineData(true, DocumentDiagnosticCodes.CapabilityNotComposed)]
+    public async Task Async_Selection_Probes_Only_Once_On_Rejection(bool recognized, string diagnostic)
+    {
+        var codec = new NeverMatchesCodec(recognized);
+        var catalog = new DocumentCodecCatalog([codec]);
+        using DocumentInput input = DocumentInput.FromBytes(Bytes("source"));
+
+        DocumentCodecSelection selection = await catalog.SelectAndReadAsync(input,
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Contains(selection.Result.Diagnostics, d => d.Code == diagnostic);
+        Assert.Equal(1, codec.Probes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancelled_Selection_Leaves_A_Forward_Source_Untouched(bool asyncRead)
+    {
+        var codec = new NeverMatchesCodec();
+        var catalog = new DocumentCodecCatalog([codec]);
+        using var source = new DocumentInputTests_ForwardOnly(Bytes("source"));
+        using DocumentInput input = DocumentInput.FromStream(source);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        await cancellation.CancelAsync();
+
+        DocumentCodecSelection selection = asyncRead
+            ? await catalog.SelectAndReadAsync(input, cancellationToken: cancellation.Token)
+            : catalog.SelectAndRead(input, cancellationToken: cancellation.Token);
+
+        Assert.Contains(selection.Result.Diagnostics, d => d.Code == DocumentDiagnosticCodes.Cancelled);
+        Assert.Equal(0, codec.Probes);
+        Assert.Equal(0, source.BytesRead);
+    }
+
+    [Fact]
+    public void Memory_Selection_Exposes_Only_The_Requested_Probe_Prefix()
+    {
+        var codec = new NeverMatchesCodec();
+        var catalog = new DocumentCodecCatalog([codec]);
+
+        catalog.Select(Bytes("a longer source"), limits: new DocumentLimits(maxProbeBytes: 4));
+
+        Assert.Equal(4, codec.ProbeLength);
+    }
+
     /// <summary>A non-seekable stream, so the selection path is exercised honestly.</summary>
     private sealed class DocumentInputTests_ForwardOnly(byte[] data) : Stream
     {
@@ -359,6 +460,8 @@ public sealed class DocumentContractTests
             get => throw new NotSupportedException();
             set => throw new NotSupportedException();
         }
+
+        public long BytesRead => _inner.Position;
 
         public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
 

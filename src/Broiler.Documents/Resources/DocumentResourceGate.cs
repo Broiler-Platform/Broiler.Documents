@@ -43,11 +43,9 @@ public static class DocumentResourceGate
         data = default;
         contentType = null;
 
-        if (!context.IsAllowed(image.ResourceId, intended, image.Resource))
-        {
-            denial = context.ExplainDenial(image.ResourceId, intended, image.Resource);
+        denial = context.GetImageDenial(image.ResourceId, intended, image.Resource);
+        if (denial is not null)
             return false;
-        }
 
         if (!image.TryGetEncoded(out data, out contentType))
         {

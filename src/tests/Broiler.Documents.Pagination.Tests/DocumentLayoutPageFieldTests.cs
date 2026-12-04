@@ -123,6 +123,33 @@ public sealed class DocumentLayoutPageFieldTests
         Assert.Equal("- 2 -", headers[restart]);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Body_Page_Fields_Follow_The_Page_Where_The_Paragraph_Is_Placed(bool keepTogether, bool explicitBreak)
+    {
+        var field = new PageField(PageFieldKind.PageNumber);
+        var document = RichTextDocument.FromParagraphs([
+            Line("opening"),
+            Field(field).WithParagraphStyle(ParagraphStyle.Default with
+            {
+                KeepTogether = keepTogether,
+                PageBreakBefore = explicitBreak,
+            }),
+        ]);
+        using var images = new ImageStore();
+        LayoutResult result = new DocumentLayout(new LayoutSettings
+        {
+            FontVerticalMetrics = _ => (120, 0),
+        }, images).Layout(document, Small);
+
+        Assert.Equal(2, result.Pages.Count);
+        LayoutLine line = Assert.Single(result.Pages[1].Lines);
+        Assert.Equal(1, line.ParagraphIndex);
+        Assert.Equal("- 2 -", string.Concat(line.Pieces.Select(piece => piece.Text)));
+    }
+
     [Fact]
     public void A_Page_Count_Field_Shows_How_Many_Pages_The_Document_Has()
     {

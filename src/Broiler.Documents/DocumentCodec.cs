@@ -78,7 +78,10 @@ public abstract class DocumentCodec(DocumentFormatDescriptor descriptor)
         }
         catch (DocumentException e)
         {
-            return DocumentReadResult.Rejected(DocumentDiagnosticCodes.InputTooLarge, e.Message);
+            string code = e is DocumentLimitExceededException || e.IsInputLimit
+                ? DocumentDiagnosticCodes.InputTooLarge
+                : DocumentDiagnosticCodes.InputUnreadable;
+            return DocumentReadResult.Rejected(code, e.Message);
         }
         catch (OperationCanceledException)
         {
@@ -114,8 +117,16 @@ public abstract class DocumentCodec(DocumentFormatDescriptor descriptor)
         }
         catch (OperationCanceledException)
         {
-            return DocumentWriteResult.Rejected(DocumentDiagnosticCodes.Cancelled,
-                "The write was cancelled before any byte reached the destination.");
+            if (request.IsStaged)
+                return DocumentWriteResult.Rejected(DocumentDiagnosticCodes.Cancelled,
+                    "The write was cancelled before the staged output could be published.");
+
+            // Legacy overrides provide no byte count when they throw. The
+            // direct destination cannot safely be assumed to be untouched.
+            return new DocumentWriteResult(0,
+                [DocumentDiagnostic.Error(DocumentDiagnosticCodes.Cancelled,
+                    "The write was cancelled and the destination may contain incomplete output.")],
+                DocumentResultStatus.Rejected, DocumentDestinationState.PartialDestination);
         }
     }
 

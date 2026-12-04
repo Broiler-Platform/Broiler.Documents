@@ -64,6 +64,122 @@ public sealed class SpreadsheetModelTests
     }
 
     [Fact]
+    public void Spreadsheet_Snapshots_Isolate_Constructor_And_Init_Collections()
+    {
+        var address = new CellAddress(0, 0);
+        var range = new CellRangeAddress(address, address);
+        var cells = new List<SpreadsheetCell> { new(address, CellValue.FromText("first")) };
+        var rows = new List<SpreadsheetRow> { new(0, cells) };
+        var widths = new List<double> { 75 };
+        var columns = new List<SpreadsheetColumn> { new(0) };
+        var ranges = new List<CellRangeAddress> { range };
+        var rules = new List<ConditionalFormatRule> { new(ConditionalFormatRuleType.Blanks) };
+        var conditions = new List<ConditionalFormat> { new(ranges, rules) };
+        var validations = new List<DataValidation>
+        {
+            new DataValidation(ranges, DataValidationType.WholeNumber) with { Ranges = ranges },
+        };
+        var values = new List<string> { "first" };
+        var filterColumns = new List<SpreadsheetFilterColumn> { new(0, values) };
+        var sheet = new SpreadsheetWorksheet("Frozen", rows, widths)
+        {
+            Columns = columns,
+            ConditionalFormats = conditions,
+            DataValidations = validations,
+            AutoFilter = new SpreadsheetAutoFilter(range, filterColumns),
+        };
+        var sheets = new List<SpreadsheetWorksheet> { sheet };
+        var workbook = new SpreadsheetWorkbook(sheets);
+
+        cells.Clear();
+        rows.Clear();
+        widths.Clear();
+        columns.Clear();
+        ranges.Clear();
+        rules.Clear();
+        conditions.Clear();
+        validations.Clear();
+        values.Clear();
+        filterColumns.Clear();
+        sheets.Clear();
+
+        Assert.Same(sheet, Assert.Single(workbook.Sheets));
+        Assert.Equal("first", sheet[0, 0]?.Value.Text);
+        Assert.Equal(75, Assert.Single(sheet.ColumnWidths));
+        Assert.Single(sheet.Columns!);
+        ConditionalFormat condition = Assert.Single(sheet.ConditionalFormats!);
+        Assert.Equal(range, Assert.Single(condition.Ranges));
+        Assert.Single(condition.Rules);
+        Assert.Equal(range, Assert.Single(Assert.Single(sheet.DataValidations!).Ranges));
+        Assert.Equal("first", Assert.Single(Assert.Single(sheet.AutoFilter.Columns).Values));
+    }
+
+    [Fact]
+    public void Spreadsheet_Projection_Keeps_Leading_And_Trailing_Empty_Cell_Lines()
+    {
+        const string text = "\n\nvalue\n";
+        var sheet = new SpreadsheetWorksheet("Text", [
+            new SpreadsheetRow(0, [new SpreadsheetCell(new CellAddress(0, 0), CellValue.FromText(text))]),
+        ]);
+        var workbook = new SpreadsheetWorkbook([sheet]);
+
+        var restored = SpreadsheetWorkbook.FromRichTextDocument(workbook.ToRichTextDocument());
+
+        SpreadsheetCell cell = Assert.IsType<SpreadsheetCell>(restored[0][0, 0]);
+        Assert.Equal(text, cell.CachedText);
+        Assert.Equal(text, cell.Value.Text);
+    }
+
+    [Fact]
+    public void Table_Free_Spreadsheet_Projection_Keeps_Formatting_And_Existing_Inference()
+    {
+        InlineStyle font = InlineStyle.Default with { Bold = true };
+        var paragraph = RichTextParagraph.Create("001", font, ParagraphStyle.Default with
+        {
+            Alignment = TextAlignment.Right,
+        });
+        var document = RichTextDocument.FromParagraphs([paragraph]);
+
+        var workbook = SpreadsheetWorkbook.FromRichTextDocument(document);
+
+        SpreadsheetCell cell = Assert.IsType<SpreadsheetCell>(workbook[0][0, 0]);
+        Assert.Equal("001", cell.CachedText);
+        Assert.Equal(1d, cell.Value.Number);
+        Assert.Equal(TextAlignment.Right, cell.Alignment);
+        Assert.Equal(font, cell.Font);
+    }
+
+    [Fact]
+    public void Table_Free_Spreadsheet_Projection_Preserves_A_Full_Cell_Hyperlink()
+    {
+        const string target = "https://example.org/";
+        var paragraph = RichTextParagraph.Create("label", InlineStyle.Default with { LinkHref = target });
+        var mixed = paragraph.Append(RichTextParagraph.Plain(" and unlinked text"));
+        var document = RichTextDocument.FromParagraphs([paragraph, mixed]);
+
+        var sheet = SpreadsheetWorkbook.FromRichTextDocument(document)[0];
+
+        Assert.Equal("label", sheet[0, 0]?.Value.Text);
+        Assert.Equal(new CellHyperlink(target), sheet[0, 0]?.Hyperlink);
+        Assert.Equal("label and unlinked text", sheet[1, 0]?.Value.Text);
+        Assert.Null(sheet[1, 0]?.Hyperlink);
+    }
+
+    [Fact]
+    public void Table_Free_Projection_Does_Not_Apply_A_Mixed_Paragraph_First_Style_To_The_Whole_Cell()
+    {
+        var paragraph = RichTextParagraph.Create("bold", InlineStyle.Default with { Bold = true })
+            .Append(RichTextParagraph.Plain(" plain"));
+        var document = RichTextDocument.FromParagraphs([paragraph]);
+
+        var workbook = SpreadsheetWorkbook.FromRichTextDocument(document);
+
+        SpreadsheetCell cell = Assert.IsType<SpreadsheetCell>(workbook[0][0, 0]);
+        Assert.Equal("bold plain", cell.CachedText);
+        Assert.Equal(InlineStyle.Default, cell.Font);
+    }
+
+    [Fact]
     public void AutoFilter_And_HiddenRows_Preserved_In_RichTextDocument_Roundtrip()
     {
         var row0 = new SpreadsheetRow(0, [

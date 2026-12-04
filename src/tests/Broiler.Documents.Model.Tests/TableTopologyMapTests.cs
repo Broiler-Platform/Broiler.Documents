@@ -212,6 +212,37 @@ public sealed class TableTopologyMapTests
     }
 
     [Fact]
+    public void Overlap_Resolution_Admits_A_Complete_Rectangle()
+    {
+        var first = new TestCell("First");
+        var span = new TestCell("Span");
+        var map = TableTopologyMap<TestCell>.Build(2, 5,
+            [(1, 2, 1, 1, first), (0, 1, 2, 2, span)]);
+
+        Assert.Same(first, map.GetCellAt(1, 2));
+        Assert.Equal((0, 3, 2, 2), map.GetCellRange(span));
+        for (int row = 0; row < 2; row++)
+        {
+            Assert.Same(span, map.GetCellAt(row, 3));
+            Assert.Same(span, map.GetCellAt(row, 4));
+        }
+    }
+
+    [Fact]
+    public void A_Later_Wide_Span_Does_Not_Invalidate_Already_Placed_Rows()
+    {
+        var earlier = new TestCell("Earlier row");
+        var wide = new TestCell("Wide");
+        var map = TableTopologyMap<TestCell>.Build(2501, 1,
+            [(2200, 0, 1, 1, earlier), (0, 0, 1, 1024, wide)]);
+
+        Assert.Same(earlier, map.GetCellAt(2200, 0));
+        var range = Assert.IsType<(int Row, int Column, int Rows, int Columns)>(map.GetCellRange(wide));
+        Assert.Same(wide, map.GetCellAt(range.Row, range.Column + range.Columns - 1));
+        Assert.True((long)map.RowCount * map.ColumnCount <= TableTopologyLimits.MaxSlots);
+    }
+
+    [Fact]
     public void Adversarial_Limits_GracefullyClamped()
     {
         var cell = new TestCell("ExtremeCell");
@@ -351,6 +382,31 @@ public sealed class TableTopologyMapTests
                 Assert.Equal(s1.ColumnSpan, s2.ColumnSpan);
             }
         }
+    }
+
+    [Fact]
+    public void Css_Row_Enumeration_Stops_At_The_Topology_Row_Limit()
+    {
+        static IEnumerable<IEnumerable<CssCellDescriptor<TestCell>>> Rows()
+        {
+            for (int i = 0; i < TableTopologyLimits.MaxRows; i++)
+                yield return [];
+            throw new InvalidOperationException("The adapter enumerated beyond its row limit.");
+        }
+
+        var map = CssTableTopologyAdapter.FromRows(Rows());
+
+        Assert.Equal(TableTopologyLimits.MaxRows, map.RowCount);
+        Assert.Empty(map.DistinctCells);
+    }
+
+    [Fact]
+    public void Combined_Edge_Enumeration_Preserves_Both_Boundary_Orders()
+    {
+        var cell = new TestCell("Cell");
+        var map = TableTopologyMap<TestCell>.Build(2, 2, [(0, 0, 1, 1, cell)]);
+
+        Assert.Equal(map.EnumerateHorizontalEdges().Concat(map.EnumerateVerticalEdges()), map.EnumerateAllEdges());
     }
 
     [Fact]

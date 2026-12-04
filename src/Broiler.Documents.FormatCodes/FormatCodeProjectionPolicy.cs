@@ -17,7 +17,7 @@ public static class FormatCodeProjectionPolicy
     {
         ArgumentNullException.ThrowIfNull(document);
         long sourceCharacters = Math.Max(0, document.ParagraphCount - 1);
-        long structuralUnits = document.ParagraphCount;
+        long structuralUnits = (long)document.ParagraphCount + document.Shapes.Count;
         foreach (RichTextParagraph paragraph in document.Paragraphs)
         {
             sourceCharacters += paragraph.Length;

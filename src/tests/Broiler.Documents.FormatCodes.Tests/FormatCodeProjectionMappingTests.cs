@@ -25,6 +25,34 @@ public sealed class FormatCodeProjectionMappingTests
     }
 
     [Fact]
+    public void Reverse_Lookup_Preserves_Both_Affinities_Across_Many_Paragraphs()
+    {
+        var paragraph = RichTextParagraph.Create("a", new InlineStyle { Bold = true })
+            .Append(RichTextParagraph.Create("b[", new InlineStyle { Italic = true }));
+        var document = RichTextDocument.FromParagraphs(Enumerable.Repeat(paragraph, 200));
+        FormatCodeProjection projection = FormatCodeProjector.Project(document,
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        for (int p = 0; p < document.ParagraphCount; p++)
+        {
+            RichTextPosition position = document.PositionAt(p, 1);
+            var expected = new List<FormatCodeCaret>();
+            for (int i = 0; i < projection.Tokens.Count; i++)
+            {
+                FormatCodeToken token = projection.Tokens[i];
+                if (token.SourceBefore == position)
+                    expected.Add(new FormatCodeCaret(i, 0, FormatCodeBoundaryAffinity.Before));
+                if (token.SourceAfter == position)
+                    expected.Add(new FormatCodeCaret(i, token.ProjectedLength, FormatCodeBoundaryAffinity.After));
+            }
+
+            var sorted = expected.OrderBy(projection.GetProjectedOffset).ThenBy(caret => caret.TokenIndex).ToArray();
+            Assert.Equal(sorted[0], projection.MapDocumentPosition(position, FormatCodeBoundaryAffinity.Before));
+            Assert.Equal(sorted[^1], projection.MapDocumentPosition(position, FormatCodeBoundaryAffinity.After));
+        }
+    }
+
+    [Fact]
     public void Literal_Text_Maps_Linearly_In_Both_Directions()
     {
         RichTextDocument document = RichTextDocument.FromPlainText("abc");

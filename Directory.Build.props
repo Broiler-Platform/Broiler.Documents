@@ -25,6 +25,10 @@
     <PackageTags>broiler;documents;rich-text;model;pagination;format-codes;codec-contract</PackageTags>
   </PropertyGroup>
 
+  <ItemGroup Condition="'$(IsPackable)' == 'true'">
+    <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+
   <!-- NU1603 (a dependency resolved to a higher preview than it asked for) stays a
        warning rather than an error. It happens when an upstream Broiler package
        names a preview its feed does not carry, e.g. Broiler.Graphics asking for a

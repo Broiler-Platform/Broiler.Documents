@@ -73,6 +73,27 @@ public sealed class DocumentPaginatorTests
     }
 
     [Fact]
+    public void Published_Layout_Lists_Cannot_Change_A_Cached_Page()
+    {
+        var document = Lines(2).WithShapes([new DocumentShape(0, 0, 0, 50, 50)]);
+        using PaginatedDocument pages = new DocumentPaginator().Paginate(document, BPageSetup.Default,
+            TestContext.Current.CancellationToken);
+        var painted = pages.GetPage(0);
+        LayoutPage layout = Assert.Single(pages.Layout.Pages);
+        var lines = Assert.IsAssignableFrom<IList<LayoutLine>>(layout.Lines);
+        var shapes = Assert.IsAssignableFrom<IList<LayoutShape>>(layout.Shapes);
+        var pieces = Assert.IsAssignableFrom<IList<LayoutPiece>>(lines[0].Pieces);
+
+        Assert.Throws<NotSupportedException>(() => lines.RemoveAt(0));
+        Assert.Throws<NotSupportedException>(() => shapes.RemoveAt(0));
+        Assert.Throws<NotSupportedException>(() => pieces.RemoveAt(0));
+
+        Assert.Same(painted, pages.GetPage(0));
+        Assert.Equal(2, layout.Lines.Count);
+        Assert.Single(layout.Shapes);
+    }
+
+    [Fact]
     public void A_Page_Carries_The_Pixels_Of_Every_Picture_It_Draws()
     {
         var image = new InlineImage(BImageResource.FromPixels(Solid(8, 4, 255, 0, 0)));
@@ -173,6 +194,57 @@ public sealed class DocumentPaginatorTests
 
         Assert.Throws<OperationCanceledException>(() => new DocumentPaginator().Paginate(Lines(1), BPageSetup.Default, cancelled.Token));
     }
+
+    [Fact]
+    public void Cancellation_During_Measurement_Stops_Body_Composition()
+    {
+        using var cancelled = new CancellationTokenSource();
+        int measurements = 0;
+        var settings = new LayoutSettings
+        {
+            FontVerticalMetrics = _ =>
+            {
+                measurements++;
+                cancelled.Cancel();
+                return (8, 2);
+            },
+        };
+        var paginator = new DocumentPaginator(settings);
+
+        Assert.Throws<OperationCanceledException>(() => paginator.Paginate(Lines(30), BPageSetup.Default, cancelled.Token));
+        Assert.Equal(1, measurements);
+    }
+
+    [Fact]
+    public void Table_Nesting_Beyond_The_Layout_Limit_Is_Reported()
+    {
+        DocumentTable table = new(0, 1, [new TableRow([new TableCell(0, 1, 0)])]);
+        for (int level = 0; level < 64; level++)
+            table = new DocumentTable(0, 1, [new TableRow([new TableCell(0, 1, 0, tables: [table])])]);
+        var document = Lines(1).WithTables([table]);
+        var paginator = new DocumentPaginator();
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            paginator.Paginate(document, BPageSetup.Default, TestContext.Current.CancellationToken));
+
+        Assert.Contains("nested table levels", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Table_Columns_Beyond_The_Layout_Limit_Are_Reported(bool autoFit)
+    {
+        var table = new DocumentTable(0, 1, [new TableRow([new TableCell(0, 1, 16_385)])], autoFit: autoFit);
+        var document = Lines(1).WithTables([table]);
+        var paginator = new DocumentPaginator();
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            paginator.Paginate(document, BPageSetup.Default, TestContext.Current.CancellationToken));
+
+        Assert.Contains("wider table", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Missing_Payload_Inline_Image_Paints_Placeholder_Box()
     {

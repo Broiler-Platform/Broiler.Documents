@@ -122,9 +122,9 @@ public sealed class DocumentResourceDecision(DocumentResourceOperations permitte
 /// the rights a round trip needs.
 /// </para>
 /// <para>
-/// A policy is asked once per distinct resource per conversion and its answer is
-/// recorded in the context, so it is consulted rather than re-run and cannot give
-/// two different answers about one resource inside one document.
+/// A builder records each admission decision and reuses it for the same payload
+/// and request context. Continuing a conversion preserves existing entries.
+/// New admissions and explicit rekeying are evaluated by the current policy.
 /// </para>
 /// </remarks>
 public abstract class DocumentResourcePolicy

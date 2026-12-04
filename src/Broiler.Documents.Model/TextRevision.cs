@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Broiler.Graphics.Color;
 
 namespace Broiler.Documents.Model;
@@ -236,6 +237,11 @@ public sealed class RevisionDisplay
                 result = result.RemoveParagraphs(table.ParagraphIndex, table.ParagraphCount);
         }
 
+        // Without deleted paragraph marks, paragraph positions are stable.
+        // Publish all inline edits together in that case.
+        if (!result.Paragraphs.Any(paragraph => paragraph.MarkStyle.Revision?.IsDeletion == true))
+            return result.MapBodyParagraphs(KeepParagraph);
+
         var boundaries = new HashSet<int>();
         foreach (DocumentTable table in result.Tables)
             AddFlowBoundaries(table, boundaries);
@@ -243,9 +249,7 @@ public sealed class RevisionDisplay
         for (int index = result.ParagraphCount - 1; index >= 0; index--)
         {
             RichTextParagraph paragraph = result.Paragraphs[index];
-            RichTextParagraph kept = WithoutDeletedRuns(paragraph);
-            if (kept.Style.PageBreakBeforeInDeletion)
-                kept = kept.WithParagraphStyle(kept.Style with { PageBreakBefore = false, PageBreakBeforeInDeletion = false });
+            RichTextParagraph kept = KeepParagraph(paragraph);
             bool markDeleted = paragraph.MarkStyle.Revision?.IsDeletion == true;
             bool canJoin = index + 1 < result.ParagraphCount && !boundaries.Contains(index + 1);
 
@@ -356,21 +360,12 @@ public sealed class RevisionDisplay
         return false;
     }
 
-    /// <summary>The paragraph without its deleted runs; the paragraph itself when it has none.</summary>
-    private static RichTextParagraph WithoutDeletedRuns(RichTextParagraph paragraph)
+    private static RichTextParagraph KeepParagraph(RichTextParagraph paragraph)
     {
-        RichTextParagraph result = paragraph;
-        int end = paragraph.Length;
-        for (int i = paragraph.Runs.Count - 1; i >= 0; i--)
-        {
-            StyleRun run = paragraph.Runs[i];
-            int start = end - run.Length;
-            if (run.Style.Revision?.IsDeletion == true && run.Length > 0)
-                result = result.RemoveRange(Math.Max(0, start), Math.Min(run.Length, end - Math.Max(0, start)));
-            end = start;
-        }
-
-        return result;
+        RichTextParagraph kept = paragraph.WithoutDeletedRuns();
+        return kept.Style.PageBreakBeforeInDeletion
+            ? kept.WithParagraphStyle(kept.Style with { PageBreakBefore = false, PageBreakBeforeInDeletion = false })
+            : kept;
     }
 
     /// <summary>

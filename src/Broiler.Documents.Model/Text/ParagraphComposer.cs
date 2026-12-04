@@ -74,15 +74,41 @@ public static class ParagraphComposer
 
             if (line.Count == 0 && item.Advance > width)
             {
-                foreach (var part in splitWord(item.Value, width))
+                var batches = new Stack<(IEnumerator<ParagraphItem<T>> Parts, double Width)>();
+                batches.Push((splitWord(item.Value, width).GetEnumerator(), width));
+                try
                 {
-                    if (line.Count > 0 && used + part.Advance > width)
+                    while (batches.TryPeek(out var batch))
                     {
-                        yield return Flush(part.Value);
-                        width = Math.Max(1, widthForLine(++lineIndex));
+                        if (!batch.Parts.MoveNext())
+                        {
+                            batches.Pop().Parts.Dispose();
+                            continue;
+                        }
+
+                        ParagraphItem<T> part = batch.Parts.Current;
+                        if (line.Count > 0 && used + part.Advance > width)
+                        {
+                            yield return Flush(part.Value);
+                            width = Math.Max(1, widthForLine(++lineIndex));
+                        }
+
+                        // A part may be wider than a later band, even though
+                        // it fit the one the splitter was asked to use.
+                        if (part.Advance > width && batch.Width > width)
+                        {
+                            batches.Push((splitWord(part.Value, width).GetEnumerator(), width));
+                            continue;
+                        }
+
+                        line.Add(part.Value);
+                        used += part.Advance;
                     }
-                    line.Add(part.Value);
-                    used += part.Advance;
+                }
+                finally
+                {
+                    while (batches.TryPop(out var pendingBatch))
+                        pendingBatch.Parts.Dispose();
                 }
                 continue;
             }

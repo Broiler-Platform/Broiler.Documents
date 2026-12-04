@@ -316,6 +316,25 @@ public class TableFormulaTests
     }
 
     [Fact]
+    public void Cyclic_Cells_Exclude_Their_Dependants_But_Include_The_Whole_Cycle()
+    {
+        var table = new DocumentTable(0, 0,
+            [new TableRow([
+                new TableCell(0, 0, 0, formula: "=B1+C1"),
+                new TableCell(0, 0, 1, formula: "=A1"),
+                new TableCell(0, 0, 2, formula: "=B1"),
+                new TableCell(0, 0, 3, formula: "=C1+1"),
+                new TableCell(0, 0, 4, formula: "=IF(FALSE,D1,7)"),
+            ])]);
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table);
+
+        Assert.Equal([0, 1, 2], result.CyclicCells.Select(address => address.Column).Order());
+        Assert.Equal(FormulaError.Cycle, result[0, 3].Error);
+        Assert.Equal(7, result[0, 4].Number);
+    }
+
+    [Fact]
     public void SelfReference_CycleDetection_FlagsCycleError()
     {
         var table = CreateTable(1, 1);
@@ -387,6 +406,26 @@ public class TableFormulaTests
 
         // Formula was recorded on cell.Formula
         Assert.Equal("=SUM(A1:B1)", updatedDoc.Tables[0].Rows[0].Cells[2].Formula);
+    }
+
+    [Fact]
+    public void Evaluating_Several_Cells_Publishes_One_Independent_Snapshot()
+    {
+        var bold = InlineStyle.Default with { Bold = true };
+        var first = RichTextParagraph.Create("=1+1", bold);
+        var second = RichTextParagraph.Plain("=2+2");
+        var extra = RichTextParagraph.Plain("second line in its cell");
+        var following = RichTextParagraph.Plain("outside the table");
+        var table = new DocumentTable(0, 3,
+            [new TableRow([new TableCell(0, 1, 0), new TableCell(1, 2, 1, formula: "=2+2")])]);
+        var document = RichTextDocument.FromParagraphs([first, second, extra, following]).WithTables([table]);
+
+        RichTextDocument computed = document.EvaluateTableFormulas(table).Document;
+
+        Assert.Equal(["2", "4", "", "outside the table"], computed.Paragraphs.Select(paragraph => paragraph.Text));
+        Assert.True(computed.Paragraphs[0].StyleAt(0).Bold);
+        Assert.Same(following, computed.Paragraphs[3]);
+        Assert.Same(extra, document.Paragraphs[2]);
     }
 
     [Fact]
@@ -511,6 +550,156 @@ public class TableFormulaTests
         var result = TableFormulaEngine.Evaluate(table1, document: doc);
 
         Assert.Equal(60d, result[0, 0].Number);
+    }
+
+    [Fact]
+    public void Local_Ranges_Outside_The_Grid_Do_Not_Read_Its_Last_Cell()
+    {
+        var table = new DocumentTable(0, 0,
+            [
+                new TableRow([
+                    new TableCell(0, 0, 0, formula: "=SUM(A5:A6)"),
+                    new TableCell(0, 0, 1, formula: "=INDEX(A5:A6,1)"),
+                    new TableCell(0, 0, 2, formula: "=A5:A6"),
+                ]),
+                new TableRow([new TableCell(0, 0, 0, value: CellValue.FromNumber(10))]),
+            ]);
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table);
+
+        Assert.Equal(0, result[0, 0].Number);
+        Assert.Equal(FormulaError.Ref, result[0, 1].Error);
+        Assert.Equal(FormulaError.Ref, result[0, 2].Error);
+    }
+
+    [Fact]
+    public void An_Empty_Directional_Reference_Does_Not_Read_A1()
+    {
+        var table = new DocumentTable(0, 0,
+            [new TableRow([
+                new TableCell(0, 0, 0, value: CellValue.FromNumber(15)),
+                new TableCell(0, 0, 1, formula: "=RIGHT"),
+            ])]);
+
+        Assert.True(TableFormulaEngine.Evaluate(table)[0, 1].IsEmpty);
+    }
+
+    [Theory]
+    [InlineData("=\"unclosed")]
+    [InlineData("='Sales")]
+    [InlineData("=SUM(1.5:2)")]
+    public void Malformed_Quoted_Tokens_And_Fractional_Row_Indices_Are_Syntax_Errors(string formula)
+    {
+        Assert.False(FormulaParser.TryParse(formula, out _, out FormulaError error));
+        Assert.Equal(FormulaError.Syntax, error);
+    }
+
+    [Fact]
+    public void Address_Parsing_Rejects_A_Column_Beyond_The_Integer_Range()
+    {
+        Assert.False(CellAddress.TryLettersToColumn("ABCDABCDABCD", out _));
+    }
+
+    [Fact]
+    public void Nonfinite_Number_Text_Stays_A_Formula_Value_Error()
+    {
+        var table = new DocumentTable(0, 0,
+            [new TableRow([new TableCell(0, 0, 0, formula: "=SIGN(\"NaN\")")])]);
+
+        Assert.Equal(FormulaError.Value, TableFormulaEngine.Evaluate(table)[0, 0].Error);
+    }
+
+    [Fact]
+    public void A_Formula_Reads_The_Supplied_Value_Of_A_Sparse_Cell()
+    {
+        var table = new DocumentTable(0, 0,
+            [new TableRow([new TableCell(0, 0, 1, formula: "=A1+1")])]);
+        var initial = new Dictionary<CellAddress, CellValue> { [new(0, 0)] = CellValue.FromNumber(41) };
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table, initialValues: initial);
+
+        Assert.Equal(41, result[0, 0].Number);
+        Assert.Equal(42, result[0, 1].Number);
+    }
+
+    [Fact]
+    public void Formula_Depth_Limit_Reports_A_Cell_Error_And_Continues_The_Sheet()
+    {
+        int depth = FormulaParser.MaxFormulaDepth;
+        string nested = new string('(', depth + 1) + "1" + new string(')', depth + 1);
+        string leftAssociative = string.Join("+", Enumerable.Repeat("1", depth + 1));
+        var table = new DocumentTable(0, 0,
+            [new TableRow([
+                new TableCell(0, 0, 0, formula: nested),
+                new TableCell(0, 0, 1, formula: leftAssociative),
+                new TableCell(0, 0, 2, formula: "2+3"),
+            ])]);
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table);
+
+        Assert.Equal(FormulaError.Num, result[0, 0].Error);
+        Assert.Equal(FormulaError.Num, result[0, 1].Error);
+        Assert.Equal(5, result[0, 2].Number);
+    }
+
+    [Fact]
+    public void Formula_Range_Work_Limit_Does_Not_Publish_A_Partial_Result()
+    {
+        TableRow[] rows =
+        [
+            new TableRow([new TableCell(0, 0, 0, formula: "=SUM(A2:SF600)"),
+                new TableCell(0, 0, 1, formula: "=SF600")]),
+            .. Enumerable.Repeat(new TableRow([]), 598),
+            new TableRow([new TableCell(0, 0, 499, value: CellValue.FromNumber(10))]),
+        ];
+        var table = new DocumentTable(0, 0, rows);
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table);
+
+        var sum = new CellAddress(0, 0);
+        Assert.Equal(FormulaError.Num, result[sum].Error);
+        Assert.False(result.Dependencies.ContainsKey(sum));
+        Assert.Equal(10, result[0, 1].Number);
+    }
+
+    [Fact]
+    public void CrossSheet_Explicit_Range_Beyond_Row_1001_Is_Evaluated_In_Full()
+    {
+        var table = new DocumentTable(0, 0,
+            [new TableRow([
+                new TableCell(0, 0, 0, formula: "=SUM(Sales!A1001:A1002)"),
+                new TableCell(0, 0, 1, formula: "=INDEX(Sales!A1001:A1002,2)"),
+            ])]);
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table, crossSheetLookup: (_, address) =>
+            CellValue.FromNumber(address.Row == 1000 ? 10 : 20));
+
+        Assert.Equal(30, result[0, 0].Number);
+        Assert.Equal(20, result[0, 1].Number);
+    }
+
+    [Fact]
+    public void CrossSheet_Whole_Column_Uses_The_Target_Sheets_Extent()
+    {
+        var summary = new DocumentTable(0, 0,
+            [new TableRow([new TableCell(0, 0, 0, formula: "=SUM(Sales!A:A)")])], name: "Summary");
+        TableRow[] salesRows = [.. Enumerable.Repeat(new TableRow([]), 1001),
+            new TableRow([new TableCell(0, 0, 0, value: CellValue.FromNumber(45))])];
+        var sales = new DocumentTable(0, 0, salesRows, name: "Sales");
+        var document = RichTextDocument.Empty.WithTables([summary, sales]);
+
+        Assert.Equal(45, TableFormulaEngine.Evaluate(summary, document)[0, 0].Number);
+    }
+
+    [Fact]
+    public void CrossSheet_Whole_Column_Needs_Dimensions_From_The_Resolver()
+    {
+        var table = new DocumentTable(0, 0,
+            [new TableRow([new TableCell(0, 0, 0, formula: "=COUNT(Sales!A:A)")])]);
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table, crossSheetLookup: (_, _) => CellValue.Empty);
+
+        Assert.Equal(FormulaError.Ref, result[0, 0].Error);
     }
 
     [Fact]

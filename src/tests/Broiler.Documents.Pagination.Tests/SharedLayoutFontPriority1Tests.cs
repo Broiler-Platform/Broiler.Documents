@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -118,6 +119,32 @@ public sealed class SharedLayoutFontPriority1Tests
     }
 
     [Fact]
+    public void Font_Metadata_Names_Must_Fit_In_Their_Declared_Table()
+    {
+        byte[] font = CreateMinimalTestSfnt("TableBounds", "Regular", 1000, 800, -200, 0);
+        Assert.NotNull(FontMetadataReader.ReadFromBytes(font));
+
+        // Keep the full font in the stream but make the name table too short
+        // to contain the strings its records refer to.
+        const int nameLengthOffset = 12 + 3 * 16 + 12;
+        BinaryPrimitives.WriteUInt32BigEndian(font.AsSpan(nameLengthOffset), 32);
+        Assert.Null(FontMetadataReader.ReadFromBytes(font));
+    }
+
+    [Fact]
+    public void Font_Metadata_Declines_A_Nonseekable_Stream()
+    {
+        using var source = new ForwardOnlyFontStream();
+        Assert.Null(FontMetadataReader.Read(source));
+    }
+
+    private sealed class ForwardOnlyFontStream : MemoryStream
+    {
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+    }
+
+    [Fact]
     public void Operation_Scoped_FontService_Resolves_Explicit_Mapping()
     {
         byte[] fontData = CreateMinimalTestSfnt("CustomHeading", "Bold", unitsPerEm: 1000, ascender: 850, descender: -250, lineGap: 50);
@@ -139,6 +166,45 @@ public sealed class SharedLayoutFontPriority1Tests
     }
 
     [Fact]
+    public void Pagination_Observes_New_Mappings_For_An_Already_Resolved_Family()
+    {
+        using var service = new DocumentFontService();
+        var adapter = new PaginationFontAdapter(service);
+        var lower = new BFontStyle("bodyfont", 10.0, BFontWeight.Normal, BFontSlant.Normal);
+        var upper = new BFontStyle("BODYFONT", 10.0, BFontWeight.Normal, BFontSlant.Normal);
+
+        Assert.Equal(8, adapter.GetVerticalMetrics(lower).Ascent);
+        Assert.Equal(8, adapter.GetVerticalMetrics(upper).Ascent);
+        service.AddFontProgram("BodyFont", CreateMinimalTestSfnt("BodyFont", "Regular", 1000, 900, -100, 0), bold: false);
+        Assert.Equal(9, adapter.GetVerticalMetrics(lower).Ascent);
+        Assert.Equal(9, adapter.GetVerticalMetrics(upper).Ascent);
+        Assert.Equal(2, service.Records.Count);
+        service.AddFontProgram("BodyFont", CreateMinimalTestSfnt("BodyFont", "Regular", 1000, 750, -250, 0), bold: false);
+        Assert.Equal(7.5, adapter.GetVerticalMetrics(upper).Ascent);
+    }
+
+    [Fact]
+    public void Host_Fallback_Updates_An_Already_Resolved_Request()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, CreateMinimalTestSfnt("Fallback", "Regular", 1000, 950, -50, 0));
+            using var service = new DocumentFontService();
+
+            Assert.Equal(FontResolutionOutcome.ApproximateModel, service.ResolveWithOutcome("UnknownFont").Outcome);
+            service.SetHostFallback(path);
+            Assert.Equal(FontResolutionOutcome.HostFallback, service.ResolveWithOutcome("UnknownFont").Outcome);
+            service.SetHostFallback(null);
+            Assert.Equal(FontResolutionOutcome.ApproximateModel, service.ResolveWithOutcome("UnknownFont").Outcome);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void Operation_Scoped_FontService_Tracks_Unmapped_Requests_And_Fallback()
     {
         using var service = new DocumentFontService();
@@ -147,6 +213,15 @@ public sealed class SharedLayoutFontPriority1Tests
         Assert.NotNull(face);
         Assert.Equal(FontResolutionOutcome.ApproximateModel, outcome);
         Assert.Contains("UnknownNoveltyFont", service.UnmappedRequests);
+    }
+
+    [Fact]
+    public void Measuring_Isolated_Surrogates_Uses_Replacement_Advances()
+    {
+        using var service = new DocumentFontService();
+        ResolvedFontFace face = Assert.IsType<ResolvedFontFace>(service.ResolveFace("BodyFont"));
+
+        Assert.Equal(face.GetAdvancePoints("a\uFFFDb\uFFFD", 10), face.GetAdvancePoints("a\uD800b\uDC00", 10));
     }
 
     [Fact]
@@ -168,6 +243,26 @@ public sealed class SharedLayoutFontPriority1Tests
 
         double spaceAdvance = adapter.GetWhitespaceWidth(fontStyle);
         Assert.True(spaceAdvance > 0 && spaceAdvance < 5.0);
+    }
+
+    [Theory]
+    [InlineData("\U0001F7E5")]
+    [InlineData("e\u0301")]
+    public void Width_Limited_Measurement_Fits_An_Entire_Grapheme(string cluster)
+    {
+        using var service = new DocumentFontService();
+        var adapter = new LayoutEnvironmentFontAdapter(service);
+        ILayoutFont font = adapter.GetFont("Body", sizePoints: 12);
+        double width = adapter.MeasureText(font, cluster).Width;
+
+        adapter.MeasureText(font, cluster + "A", maxWidthPx: 0.1, out int charFit, out double fittedWidth);
+
+        Assert.Equal(cluster.Length, charFit);
+        Assert.Equal(width, fittedWidth, precision: 4);
+
+        adapter.MeasureText(font, cluster + "A", maxWidthPx: width + 0.01, out charFit, out fittedWidth);
+        Assert.Equal(cluster.Length, charFit);
+        Assert.Equal(width, fittedWidth, precision: 4);
     }
 
     [Fact]

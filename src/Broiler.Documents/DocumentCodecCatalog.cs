@@ -66,7 +66,8 @@ public sealed class DocumentCodecCatalog
     /// <summary>Select the highest-confidence codec for an in-memory prefix.</summary>
     public DocumentCodecMatch? Select(ReadOnlyMemory<byte> prefix, DocumentSourceHints? hints = null, DocumentLimits? limits = null)
     {
-        var request = new DocumentProbeRequest(prefix, hints, limits ?? DocumentLimits.Default);
+        DocumentLimits effective = limits ?? DocumentLimits.Default;
+        var request = new DocumentProbeRequest(prefix[..Math.Min(prefix.Length, effective.MaxProbeBytes)], hints, effective);
 
         DocumentCodecMatch? best = null;
         foreach (DocumentCodec codec in _codecs)
@@ -98,24 +99,12 @@ public sealed class DocumentCodecCatalog
         ArgumentNullException.ThrowIfNull(input);
         DocumentReadOptions effective = options ?? DocumentReadOptions.Default;
 
-        ReadOnlyMemory<byte> prefix = input.Peek(effective.Limits.MaxProbeBytes);
-        DocumentCodecMatch? match = Select(prefix, hints, effective.Limits);
-
-        if (match is null)
-        {
-            return new DocumentCodecSelection(null, DocumentReadResult.Rejected(DocumentDiagnosticCodes.InputUnreadable,
-                    "No composed codec recognized the source. The catalog holds " +
-                    $"{_codecs.Count} codecs; none matched its content signature, filename, or MIME hint."));
-        }
-
-        if (!match.Codec.CanRead)
-        {
-            return new DocumentCodecSelection(match, DocumentReadResult.Rejected(DocumentDiagnosticCodes.CapabilityNotComposed,
-                    $"The {match.Codec.Name} codec recognized the source but does not implement reading."));
-        }
+        DocumentCodecMatch? match = ProbeForRead(input, effective, hints, cancellationToken);
+        if (GetSelectionRejection(match, cancellationToken) is { } rejection)
+            return rejection;
 
         var request = new DocumentReadRequest(input, effective, cancellationToken, hints);
-        return new DocumentCodecSelection(match, match.Codec.Read(request));
+        return new DocumentCodecSelection(match, match!.Codec.Read(request));
     }
 
     /// <summary>The asynchronous form of <see cref="SelectAndRead"/>.</summary>
@@ -125,18 +114,40 @@ public sealed class DocumentCodecCatalog
         ArgumentNullException.ThrowIfNull(input);
         DocumentReadOptions effective = options ?? DocumentReadOptions.Default;
 
-        ReadOnlyMemory<byte> prefix = input.Peek(effective.Limits.MaxProbeBytes);
-        DocumentCodecMatch? match = Select(prefix, hints, effective.Limits);
-
-        if (match is null || !match.Codec.CanRead)
-        {
-            // Reuse the synchronous path's wording for the two non-reading cases;
-            // neither touches the input, so there is nothing to await.
-            return SelectAndRead(input, effective, hints, cancellationToken);
-        }
+        DocumentCodecMatch? match = ProbeForRead(input, effective, hints, cancellationToken);
+        if (GetSelectionRejection(match, cancellationToken) is { } rejection)
+            return rejection;
 
         var request = new DocumentReadRequest(input, effective, cancellationToken, hints);
-        return new DocumentCodecSelection(match, await match.Codec.ReadAsync(request).ConfigureAwait(false));
+        return new DocumentCodecSelection(match, await match!.Codec.ReadAsync(request).ConfigureAwait(false));
+    }
+
+    private DocumentCodecMatch? ProbeForRead(DocumentInput input, DocumentReadOptions options,
+        DocumentSourceHints? hints, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return null;
+
+        ReadOnlyMemory<byte> prefix = input.Peek(options.Limits.MaxProbeBytes);
+        return cancellationToken.IsCancellationRequested ? null : Select(prefix, hints, options.Limits);
+    }
+
+    private DocumentCodecSelection? GetSelectionRejection(DocumentCodecMatch? match, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return new DocumentCodecSelection(match, DocumentReadResult.Rejected(DocumentDiagnosticCodes.Cancelled,
+                "The read was cancelled before it began."));
+
+        if (match is null)
+            return new DocumentCodecSelection(null, DocumentReadResult.Rejected(DocumentDiagnosticCodes.InputUnreadable,
+                "No composed codec recognized the source. The catalog holds " +
+                $"{_codecs.Count} codecs; none matched its content signature, filename, or MIME hint."));
+
+        if (!match.Codec.CanRead)
+            return new DocumentCodecSelection(match, DocumentReadResult.Rejected(DocumentDiagnosticCodes.CapabilityNotComposed,
+                $"The {match.Codec.Name} codec recognized the source but does not implement reading."));
+
+        return null;
     }
 
     private static byte[] ReadPrefix(Stream stream, int maxBytes)

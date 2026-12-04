@@ -23,7 +23,9 @@ namespace Broiler.Documents;
 /// <para>
 /// <b>Ownership is explicit.</b> An input created over a caller's stream does not
 /// close it unless the caller says so. Disposing an input never disposes a buffer
-/// the caller still owns.
+/// the caller still owns. Callers must serialize probing, opening, materializing
+/// and disposing an input instance. Once a spooled input is ready, each stream
+/// opened from it can be read independently while the input remains alive.
 /// </para>
 /// <para>
 /// <b>There is no ambient spooling.</b> By default, materialization is memory-only and
@@ -131,6 +133,10 @@ public abstract class DocumentInput : IDisposable
     /// Creates a spooling document input over <paramref name="source"/> governed by the host-supplied
     /// <paramref name="policy"/>.
     /// </summary>
+    /// <remarks>
+    /// If materialization fails after spooling has begun, the input cannot be
+    /// reused. The underlying source can have advanced without a complete replay.
+    /// </remarks>
     /// <param name="source">The source stream to read and spool.</param>
     /// <param name="policy">The host-supplied spool policy defining directory, quota, and cleanup.</param>
     /// <param name="leaveOpen">When true, disposing this input does not dispose <paramref name="source"/>.</param>
@@ -173,12 +179,20 @@ public abstract class DocumentInput : IDisposable
             throw new ArgumentException("A document input needs a readable stream.", nameof(source));
 
         var input = new SpoolingDocumentInput(source, policy, leaveOpen);
-        await input.EnsureSpooledAsync(cancellationToken).ConfigureAwait(false);
-        return input;
+        try
+        {
+            await input.EnsureSpooledAsync(cancellationToken).ConfigureAwait(false);
+            return input;
+        }
+        catch
+        {
+            try { input.Dispose(); } catch { }
+            throw;
+        }
     }
 
     internal static DocumentException TooLarge(long maxBytes) =>
-        new($"The document source is larger than the {maxBytes}-byte limit for this read.");
+        new($"The document source is larger than the {maxBytes}-byte limit for this read.") { IsInputLimit = true };
 
     /// <summary>Releases resources held by the document input.</summary>
     public void Dispose()
@@ -524,12 +538,11 @@ public abstract class DocumentInput : IDisposable
     {
         private byte[] _prefix = [];
         private int _prefixLength;
-        private int _prefixConsumed;
-
         private bool _isSpooled;
         private ReadOnlyMemory<byte>? _memoryBytes;
         private string? _spoolFilePath;
         private long _spooledLength;
+        private Exception? _spoolFailure;
         private readonly object _syncLock = new();
 
         public override long? KnownLength
@@ -538,12 +551,14 @@ public abstract class DocumentInput : IDisposable
             {
                 if (_isSpooled)
                     return _spooledLength;
+                if (_spoolFailure is not null)
+                    return null;
 
                 if (source.CanSeek)
                 {
                     try
                     {
-                        return source.Length - source.Position + (_prefixLength - _prefixConsumed);
+                        return source.Length - source.Position + _prefixLength;
                     }
                     catch (NotSupportedException) { }
                 }
@@ -558,6 +573,7 @@ public abstract class DocumentInput : IDisposable
         {
             lock (_syncLock)
             {
+                ThrowIfSpoolFailed();
                 if (_isSpooled)
                 {
                     if (_memoryBytes is { } mem)
@@ -566,7 +582,7 @@ public abstract class DocumentInput : IDisposable
                     if (_prefixLength >= byteCount)
                         return _prefix.AsMemory(0, Math.Min(byteCount, _prefixLength));
 
-                    using var fs = new FileStream(_spoolFilePath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var fs = new FileStream(_spoolFilePath!, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                     int toRead = (int)Math.Min(byteCount, fs.Length);
                     byte[] buf = new byte[toRead];
                     int read = fs.Read(buf, 0, toRead);
@@ -574,17 +590,16 @@ public abstract class DocumentInput : IDisposable
                 }
 
                 EnsurePrefixBuffered(byteCount);
-                return _prefix.AsMemory(_prefixConsumed, Math.Min(byteCount, _prefixLength - _prefixConsumed));
+                return _prefix.AsMemory(0, Math.Min(byteCount, _prefixLength));
             }
         }
 
         private void EnsurePrefixBuffered(int byteCount)
         {
-            int available = _prefixLength - _prefixConsumed;
-            if (available >= byteCount)
+            if (_prefixLength >= byteCount)
                 return;
 
-            int needed = byteCount - available;
+            int needed = byteCount - _prefixLength;
             if (_prefix.Length < _prefixLength + needed)
                 Array.Resize(ref _prefix, _prefixLength + needed);
 
@@ -598,24 +613,37 @@ public abstract class DocumentInput : IDisposable
             }
         }
 
-        internal void EnsureSpooled()
+        private void ThrowIfSpoolFailed()
+        {
+            if (_spoolFailure is not null)
+                throw new InvalidOperationException("The document input cannot be replayed after spooling failed.", _spoolFailure);
+        }
+
+        private DocumentException SpoolLimitError(long maxBytes) =>
+            maxBytes < policy.MaxSpoolBytes
+                ? TooLarge(maxBytes)
+                : new DocumentLimitExceededException($"The spooled document exceeded the quota of {policy.MaxSpoolBytes} bytes.");
+
+        private static int BoundedReadSize(int requested, long remaining) =>
+            remaining >= requested ? requested : (int)remaining + 1;
+
+        internal void EnsureSpooled(long maxBytes = long.MaxValue)
         {
             lock (_syncLock)
             {
+                ThrowIfSpoolFailed();
                 if (_isSpooled)
                     return;
 
-                int unconsumedPrefix = _prefixLength - _prefixConsumed;
-                var memoryBuffer = new MemoryStream();
-                if (unconsumedPrefix > 0)
-                {
-                    memoryBuffer.Write(_prefix, _prefixConsumed, unconsumedPrefix);
-                    _prefixConsumed = _prefixLength;
-                }
+                long byteLimit = Math.Min(maxBytes, policy.MaxSpoolBytes);
+                if (_prefixLength > byteLimit)
+                    throw SpoolLimitError(maxBytes);
+
+                using var memoryBuffer = new MemoryStream();
+                if (_prefixLength > 0)
+                    memoryBuffer.Write(_prefix, 0, _prefixLength);
 
                 long totalBytes = memoryBuffer.Length;
-                if (totalBytes > policy.MaxSpoolBytes)
-                    throw new DocumentLimitExceededException($"The spooled document exceeded the quota of {policy.MaxSpoolBytes} bytes.");
 
                 byte[] chunk = ArrayPool<byte>.Shared.Rent(81920);
                 string? tempFile = null;
@@ -625,8 +653,7 @@ public abstract class DocumentInput : IDisposable
                 {
                     if (policy.MemoryThresholdBytes == 0)
                     {
-                        tempFile = CreateSpoolFilePath(policy);
-                        diskStream = CreateSpoolFileStream(tempFile);
+                        (tempFile, diskStream) = CreateSpoolFile(policy);
                         if (memoryBuffer.Length > 0)
                         {
                             memoryBuffer.Position = 0;
@@ -643,7 +670,7 @@ public abstract class DocumentInput : IDisposable
                             {
                                 int toRead = (int)Math.Min(chunk.Length, (long)policy.MemoryThresholdBytes - totalBytes + 1);
                                 if (toRead <= 0) toRead = chunk.Length;
-                                int read = source.Read(chunk, 0, toRead);
+                                int read = source.Read(chunk, 0, BoundedReadSize(toRead, byteLimit - totalBytes));
                                 if (read == 0)
                                 {
                                     _memoryBytes = memoryBuffer.ToArray();
@@ -652,15 +679,14 @@ public abstract class DocumentInput : IDisposable
                                     return;
                                 }
 
+                                if (read > byteLimit - totalBytes)
+                                    throw SpoolLimitError(maxBytes);
                                 totalBytes += read;
-                                if (totalBytes > policy.MaxSpoolBytes)
-                                    throw new DocumentLimitExceededException($"The spooled document exceeded the quota of {policy.MaxSpoolBytes} bytes.");
 
                                 memoryBuffer.Write(chunk, 0, read);
                                 if (totalBytes > policy.MemoryThresholdBytes)
                                 {
-                                    tempFile = CreateSpoolFilePath(policy);
-                                    diskStream = CreateSpoolFileStream(tempFile);
+                                    (tempFile, diskStream) = CreateSpoolFile(policy);
                                     memoryBuffer.Position = 0;
                                     memoryBuffer.CopyTo(diskStream);
                                     memoryBuffer.SetLength(0);
@@ -668,8 +694,7 @@ public abstract class DocumentInput : IDisposable
                             }
                             else
                             {
-                                tempFile = CreateSpoolFilePath(policy);
-                                diskStream = CreateSpoolFileStream(tempFile);
+                                (tempFile, diskStream) = CreateSpoolFile(policy);
                                 memoryBuffer.Position = 0;
                                 memoryBuffer.CopyTo(diskStream);
                                 memoryBuffer.SetLength(0);
@@ -677,13 +702,13 @@ public abstract class DocumentInput : IDisposable
                         }
                         else
                         {
-                            int read = source.Read(chunk, 0, chunk.Length);
+                            int read = source.Read(chunk, 0, BoundedReadSize(chunk.Length, byteLimit - totalBytes));
                             if (read == 0)
                                 break;
 
+                            if (read > byteLimit - totalBytes)
+                                throw SpoolLimitError(maxBytes);
                             totalBytes += read;
-                            if (totalBytes > policy.MaxSpoolBytes)
-                                throw new DocumentLimitExceededException($"The spooled document exceeded the quota of {policy.MaxSpoolBytes} bytes.");
 
                             diskStream.Write(chunk, 0, read);
                         }
@@ -706,9 +731,10 @@ public abstract class DocumentInput : IDisposable
                         _isSpooled = true;
                     }
                 }
-                catch
+                catch (Exception exception)
                 {
-                    diskStream?.Dispose();
+                    _spoolFailure = exception;
+                    try { diskStream?.Dispose(); } catch { }
                     if (tempFile is not null)
                     {
                         try { File.Delete(tempFile); } catch { }
@@ -718,27 +744,26 @@ public abstract class DocumentInput : IDisposable
                 finally
                 {
                     ArrayPool<byte>.Shared.Return(chunk);
-                    memoryBuffer.Dispose();
                 }
             }
         }
 
-        internal async Task EnsureSpooledAsync(CancellationToken cancellationToken)
+        internal async Task EnsureSpooledAsync(CancellationToken cancellationToken, long maxBytes = long.MaxValue)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfSpoolFailed();
             if (_isSpooled)
                 return;
 
-            int unconsumedPrefix = _prefixLength - _prefixConsumed;
-            var memoryBuffer = new MemoryStream();
-            if (unconsumedPrefix > 0)
-            {
-                memoryBuffer.Write(_prefix, _prefixConsumed, unconsumedPrefix);
-                _prefixConsumed = _prefixLength;
-            }
+            long byteLimit = Math.Min(maxBytes, policy.MaxSpoolBytes);
+            if (_prefixLength > byteLimit)
+                throw SpoolLimitError(maxBytes);
+
+            using var memoryBuffer = new MemoryStream();
+            if (_prefixLength > 0)
+                memoryBuffer.Write(_prefix, 0, _prefixLength);
 
             long totalBytes = memoryBuffer.Length;
-            if (totalBytes > policy.MaxSpoolBytes)
-                throw new DocumentLimitExceededException($"The spooled document exceeded the quota of {policy.MaxSpoolBytes} bytes.");
 
             byte[] chunk = ArrayPool<byte>.Shared.Rent(81920);
             string? tempFile = null;
@@ -748,8 +773,7 @@ public abstract class DocumentInput : IDisposable
             {
                 if (policy.MemoryThresholdBytes == 0)
                 {
-                    tempFile = CreateSpoolFilePath(policy);
-                    diskStream = CreateSpoolFileStream(tempFile);
+                    (tempFile, diskStream) = CreateSpoolFile(policy);
                     if (memoryBuffer.Length > 0)
                     {
                         memoryBuffer.Position = 0;
@@ -768,7 +792,8 @@ public abstract class DocumentInput : IDisposable
                         {
                             int toRead = (int)Math.Min(chunk.Length, (long)policy.MemoryThresholdBytes - totalBytes + 1);
                             if (toRead <= 0) toRead = chunk.Length;
-                            int read = await source.ReadAsync(chunk.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+                            int count = BoundedReadSize(toRead, byteLimit - totalBytes);
+                            int read = await source.ReadAsync(chunk.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
                             if (read == 0)
                             {
                                 _memoryBytes = memoryBuffer.ToArray();
@@ -777,15 +802,14 @@ public abstract class DocumentInput : IDisposable
                                 return;
                             }
 
+                            if (read > byteLimit - totalBytes)
+                                throw SpoolLimitError(maxBytes);
                             totalBytes += read;
-                            if (totalBytes > policy.MaxSpoolBytes)
-                                throw new DocumentLimitExceededException($"The spooled document exceeded the quota of {policy.MaxSpoolBytes} bytes.");
 
                             memoryBuffer.Write(chunk, 0, read);
                             if (totalBytes > policy.MemoryThresholdBytes)
                             {
-                                tempFile = CreateSpoolFilePath(policy);
-                                diskStream = CreateSpoolFileStream(tempFile);
+                                (tempFile, diskStream) = CreateSpoolFile(policy);
                                 memoryBuffer.Position = 0;
                                 await memoryBuffer.CopyToAsync(diskStream, cancellationToken).ConfigureAwait(false);
                                 memoryBuffer.SetLength(0);
@@ -793,8 +817,7 @@ public abstract class DocumentInput : IDisposable
                         }
                         else
                         {
-                            tempFile = CreateSpoolFilePath(policy);
-                            diskStream = CreateSpoolFileStream(tempFile);
+                            (tempFile, diskStream) = CreateSpoolFile(policy);
                             memoryBuffer.Position = 0;
                             await memoryBuffer.CopyToAsync(diskStream, cancellationToken).ConfigureAwait(false);
                             memoryBuffer.SetLength(0);
@@ -802,13 +825,14 @@ public abstract class DocumentInput : IDisposable
                     }
                     else
                     {
-                        int read = await source.ReadAsync(chunk.AsMemory(0, chunk.Length), cancellationToken).ConfigureAwait(false);
+                        int count = BoundedReadSize(chunk.Length, byteLimit - totalBytes);
+                        int read = await source.ReadAsync(chunk.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
                         if (read == 0)
                             break;
 
+                        if (read > byteLimit - totalBytes)
+                            throw SpoolLimitError(maxBytes);
                         totalBytes += read;
-                        if (totalBytes > policy.MaxSpoolBytes)
-                            throw new DocumentLimitExceededException($"The spooled document exceeded the quota of {policy.MaxSpoolBytes} bytes.");
 
                         await diskStream.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                     }
@@ -831,10 +855,13 @@ public abstract class DocumentInput : IDisposable
                     _isSpooled = true;
                 }
             }
-            catch
+            catch (Exception exception)
             {
+                _spoolFailure = exception;
                 if (diskStream is not null)
-                    await diskStream.DisposeAsync().ConfigureAwait(false);
+                {
+                    try { await diskStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
                 if (tempFile is not null)
                 {
                     try { File.Delete(tempFile); } catch { }
@@ -844,44 +871,31 @@ public abstract class DocumentInput : IDisposable
             finally
             {
                 ArrayPool<byte>.Shared.Return(chunk);
-                memoryBuffer.Dispose();
             }
         }
 
-        private static string CreateSpoolFilePath(DocumentSpoolPolicy policy)
+        private static (string Path, FileStream Stream) CreateSpoolFile(DocumentSpoolPolicy policy)
         {
             string fileName = $"{policy.FilePrefix}{Environment.ProcessId}-{Guid.NewGuid():N}.spool";
-            return Path.Combine(policy.DirectoryPath, fileName);
-        }
+            string path = Path.Combine(policy.DirectoryPath, fileName);
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.ReadWrite,
+                Share = FileShare.Read | FileShare.Delete,
+                BufferSize = 81920,
+                Options = FileOptions.Asynchronous,
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
 
-        private static FileStream CreateSpoolFileStream(string filePath)
-        {
-            var stream = new FileStream(
-                filePath,
-                FileMode.CreateNew,
-                FileAccess.ReadWrite,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: 81920,
-                FileOptions.Asynchronous);
-
+            var stream = new FileStream(path, options);
             if (OperatingSystem.IsWindows())
             {
-                try
-                {
-                    File.SetAttributes(filePath, FileAttributes.Temporary);
-                }
-                catch { }
-            }
-            else
-            {
-                try
-                {
-                    File.SetUnixFileMode(filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                }
-                catch { }
+                try { File.SetAttributes(path, FileAttributes.Temporary); } catch { }
             }
 
-            return stream;
+            return (path, stream);
         }
 
         protected override Stream OpenStreamCore()
@@ -895,13 +909,13 @@ public abstract class DocumentInput : IDisposable
                 _spoolFilePath!,
                 FileMode.Open,
                 FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
+                FileShare.Read | FileShare.Delete,
                 bufferSize: 81920);
         }
 
         protected override ReadOnlyMemory<byte> MaterializeCore(long maxBytes)
         {
-            EnsureSpooled();
+            EnsureSpooled(maxBytes);
 
             if (_spooledLength > maxBytes)
                 throw TooLarge(maxBytes);
@@ -914,7 +928,7 @@ public abstract class DocumentInput : IDisposable
 
         protected override async ValueTask<ReadOnlyMemory<byte>> MaterializeAsyncCore(long maxBytes, CancellationToken cancellationToken)
         {
-            await EnsureSpooledAsync(cancellationToken).ConfigureAwait(false);
+            await EnsureSpooledAsync(cancellationToken, maxBytes).ConfigureAwait(false);
 
             if (_spooledLength > maxBytes)
                 throw TooLarge(maxBytes);

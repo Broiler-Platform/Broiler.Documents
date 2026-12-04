@@ -187,6 +187,29 @@ public sealed class SharedLayoutExclusionsPriority2Tests
     }
 
     [Fact]
+    public void A_Detailed_Rectangular_Contour_Matches_A_Four_Corner_Box()
+    {
+        const int subdivisions = 128;
+        var contour = new List<(double X, double Y)>();
+        for (int i = 0; i <= subdivisions; i++)
+            contour.Add((0, (double)i / subdivisions));
+        for (int i = subdivisions; i >= 0; i--)
+            contour.Add((1, (double)i / subdivisions));
+
+        var detailed = new DocumentShape(0, 0, 0, 40, 100, wrap: ShapeWrap.Square) { WrapPolygon = contour };
+        var simple = new DocumentShape(0, 0, 0, 40, 100, wrap: ShapeWrap.Square)
+            { WrapPolygon = [(0, 0), (0, 1), (1, 1), (1, 0)] };
+        var detailBands = new TextWrapExclusions();
+        var simpleBands = new TextWrapExclusions();
+        detailBands.Add(detailed, 0, height: null);
+        simpleBands.Add(simple, 0, height: null);
+
+        Assert.Equal(subdivisions, detailBands.Kernel.Obstacles.Count);
+        foreach (double top in new[] { 0d, 25d, 50d, 75d, 99d, 100d })
+            Assert.Equal(simpleBands.Band(top, top + 0.25, 150), detailBands.Band(top, top + 0.25, 150));
+    }
+
+    [Fact]
     public void TextWrapExclusions_WrapPolygon_LeavesTheOutlinesOpenCornerToText()
     {
         // tdf123163-1.docx: a wrapThrough picture whose outline covers its

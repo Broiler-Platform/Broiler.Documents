@@ -595,9 +595,7 @@ public static class CellNumberFormatter
 
     private static FormattedCellResult FormatTextSection(FormatSection section, string text)
     {
-        string pat = section.RawPattern;
-        string result = pat.Contains('@') ? pat.Replace("@", text) : (pat + text);
-        result = CleanLiteralString(result);
+        string result = CleanLiteralString(section.RawPattern, text);
         return new FormattedCellResult(result, section.Color, CellDataType.Text);
     }
 
@@ -626,7 +624,11 @@ public static class CellNumberFormatter
             displayVal /= Math.Pow(1000.0, section.ScalingCommas);
 
         string numText;
-        if (section.HasScientific)
+        if (!double.IsFinite(displayVal))
+        {
+            numText = Math.Abs(displayVal).ToString(culture);
+        }
+        else if (section.HasScientific)
         {
             string fmt = "E" + Math.Max(0, section.MaxDecDigits);
             string rawSci = displayVal.ToString(fmt, culture);
@@ -635,8 +637,11 @@ public static class CellNumberFormatter
         }
         else
         {
-            double rounded = Math.Round(Math.Abs(displayVal), section.MaxDecDigits, MidpointRounding.AwayFromZero);
-            long intPart = (long)Math.Truncate(rounded);
+            // Double rounding supports up to 15 fractional digits. Additional
+            // required places are displayed as zeros without rounding again.
+            int roundDigits = Math.Min(15, section.MaxDecDigits);
+            double rounded = Math.Round(Math.Abs(displayVal), roundDigits, MidpointRounding.AwayFromZero);
+            double intPart = Math.Truncate(rounded);
             double fracPart = rounded - intPart;
 
             string intStr;
@@ -646,19 +651,16 @@ public static class CellNumberFormatter
             }
             else
             {
-                intStr = intPart.ToString("D" + section.MinIntDigits, CultureInfo.InvariantCulture);
+                intStr = intPart.ToString("F0", CultureInfo.InvariantCulture).PadLeft(section.MinIntDigits, '0');
                 if (section.HasThousandsGrouping && intStr.Length > 3)
                 {
                     string groupSep = culture.NumberFormat.NumberGroupSeparator;
+                    int firstGroup = (intStr.Length - 1) % 3 + 1;
                     var sb = new StringBuilder();
-                    int count = 0;
-                    for (int i = intStr.Length - 1; i >= 0; i--)
-                    {
-                        sb.Insert(0, intStr[i]);
-                        count++;
-                        if (count % 3 == 0 && i > 0)
-                            sb.Insert(0, groupSep);
-                    }
+                    sb.Append(intStr, 0, firstGroup);
+                    for (int i = firstGroup; i < intStr.Length; i += 3)
+                        sb.Append(groupSep).Append(intStr, i, 3);
+
                     intStr = sb.ToString();
                 }
             }
@@ -666,11 +668,9 @@ public static class CellNumberFormatter
             string fracStr = string.Empty;
             if (section.MaxDecDigits > 0)
             {
-                long scaledFrac = (long)Math.Round(fracPart * Math.Pow(10, section.MaxDecDigits), MidpointRounding.AwayFromZero);
-                string rawFrac = scaledFrac.ToString("D" + section.MaxDecDigits, CultureInfo.InvariantCulture);
-
-                while (rawFrac.Length > section.MinDecDigits && rawFrac.EndsWith('0'))
-                    rawFrac = rawFrac[..^1];
+                long scaledFrac = (long)Math.Round(fracPart * Math.Pow(10, roundDigits), MidpointRounding.AwayFromZero);
+                string rawFrac = scaledFrac.ToString("D" + roundDigits, CultureInfo.InvariantCulture)
+                    .TrimEnd('0').PadRight(section.MinDecDigits, '0');
 
                 if (rawFrac.Length > 0)
                     fracStr = culture.NumberFormat.NumberDecimalSeparator + rawFrac;
@@ -766,13 +766,13 @@ public static class CellNumberFormatter
                                               (t.Text.Contains("am", StringComparison.Ordinal) ? "am" : "AM"));
                     break;
                 case DtTokenType.ElapsedHours:
-                    sb.Append(((long)(rawSerial * 24)).ToString(CultureInfo.InvariantCulture));
+                    sb.Append(FormatElapsed(rawSerial * 24, t.Text.Length));
                     break;
                 case DtTokenType.ElapsedMinutes:
-                    sb.Append(((long)(rawSerial * 1440)).ToString(CultureInfo.InvariantCulture));
+                    sb.Append(FormatElapsed(rawSerial * 1440, t.Text.Length));
                     break;
                 case DtTokenType.ElapsedSeconds:
-                    sb.Append(((long)(rawSerial * 86400)).ToString(CultureInfo.InvariantCulture));
+                    sb.Append(FormatElapsed(rawSerial * 86400, t.Text.Length));
                     break;
                 case DtTokenType.Literal:
                     sb.Append(t.Text);
@@ -781,6 +781,30 @@ public static class CellNumberFormatter
         }
 
         return sb.ToString();
+    }
+
+    private static string FormatElapsed(double value, int digits)
+    {
+        double integral = Math.Truncate(value);
+        string magnitude = Math.Abs(integral).ToString("F0", CultureInfo.InvariantCulture).PadLeft(digits, '0');
+        return integral < 0 ? "-" + magnitude : magnitude;
+    }
+
+    private static DtTokenType ElapsedUnit(ReadOnlySpan<char> tag)
+    {
+        if (tag.Length is < 1 or > 2)
+            return DtTokenType.Literal;
+        char unit = char.ToLowerInvariant(tag[0]);
+        if (tag.Length == 2 && char.ToLowerInvariant(tag[1]) != unit)
+            return DtTokenType.Literal;
+
+        return unit switch
+        {
+            'h' => DtTokenType.ElapsedHours,
+            'm' => DtTokenType.ElapsedMinutes,
+            's' => DtTokenType.ElapsedSeconds,
+            _ => DtTokenType.Literal,
+        };
     }
 
     private enum DtTokenType
@@ -824,23 +848,21 @@ public static class CellNumberFormatter
                 continue;
             }
 
-            if (ch == '[' && i + 2 < n && (pattern[i + 1] == 'h' || pattern[i + 1] == 'H') && pattern[i + 2] == ']')
+            if (ch == '[')
             {
-                rawTokens.Add(new DtToken(DtTokenType.ElapsedHours, "[h]"));
-                i += 3;
-                continue;
-            }
-            if (ch == '[' && i + 2 < n && (pattern[i + 1] == 'm' || pattern[i + 1] == 'M') && pattern[i + 2] == ']')
-            {
-                rawTokens.Add(new DtToken(DtTokenType.ElapsedMinutes, "[m]"));
-                i += 3;
-                continue;
-            }
-            if (ch == '[' && i + 2 < n && (pattern[i + 1] == 's' || pattern[i + 1] == 'S') && pattern[i + 2] == ']')
-            {
-                rawTokens.Add(new DtToken(DtTokenType.ElapsedSeconds, "[s]"));
-                i += 3;
-                continue;
+                ReadOnlySpan<char> rest = pattern.AsSpan(i + 1);
+                int end = rest.IndexOfAny('[', ']');
+                if (end >= 0 && rest[end] == ']')
+                {
+                    ReadOnlySpan<char> tag = rest[..end].Trim();
+                    DtTokenType elapsed = ElapsedUnit(tag);
+                    if (elapsed != DtTokenType.Literal)
+                    {
+                        rawTokens.Add(new DtToken(elapsed, tag.ToString()));
+                        i += end + 2;
+                        continue;
+                    }
+                }
             }
 
             if (i + 4 < n && string.Equals(pattern.Substring(i, 5), "AM/PM", StringComparison.OrdinalIgnoreCase))
@@ -903,7 +925,7 @@ public static class CellNumberFormatter
                 bool precededByHour = false;
                 for (int p = idx - 1; p >= 0; p--)
                 {
-                    if (rawTokens[p].Type is DtTokenType.Hour1 or DtTokenType.Hour2)
+                    if (rawTokens[p].Type is DtTokenType.Hour1 or DtTokenType.Hour2 or DtTokenType.ElapsedHours)
                     {
                         precededByHour = true;
                         break;
@@ -915,7 +937,7 @@ public static class CellNumberFormatter
                 bool followedBySecond = false;
                 for (int f = idx + 1; f < rawTokens.Count; f++)
                 {
-                    if (rawTokens[f].Type is DtTokenType.Second1 or DtTokenType.Second2)
+                    if (rawTokens[f].Type is DtTokenType.Second1 or DtTokenType.Second2 or DtTokenType.ElapsedSeconds)
                     {
                         followedBySecond = true;
                         break;
@@ -998,16 +1020,8 @@ public static class CellNumberFormatter
 
             string tag = clean.Substring(1, closeIdx - 1).Trim();
 
-            // Elapsed time patterns like [h], [m], [s] are part of datetime pattern
-            if (string.Equals(tag, "h", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(tag, "hh", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(tag, "m", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(tag, "mm", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(tag, "s", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(tag, "ss", StringComparison.OrdinalIgnoreCase))
-            {
+            if (ElapsedUnit(tag) != DtTokenType.Literal)
                 break;
-            }
 
             // Color tag
             if (TryParseColor(tag, out var color))
@@ -1158,9 +1172,10 @@ public static class CellNumberFormatter
             section.Prefix = section.CurrencySymbol + section.Prefix;
     }
 
-    private static string CleanLiteralString(string raw)
+    private static string CleanLiteralString(string raw, string? textValue = null)
     {
         var sb = new StringBuilder();
+        bool substituted = false;
         int i = 0;
         while (i < raw.Length)
         {
@@ -1189,6 +1204,12 @@ public static class CellNumberFormatter
             {
                 i += 2; // skip * and fill char
             }
+            else if (c == '@' && textValue is not null)
+            {
+                sb.Append(textValue);
+                substituted = true;
+                i++;
+            }
             else if (c != ',')
             {
                 sb.Append(c);
@@ -1199,14 +1220,27 @@ public static class CellNumberFormatter
                 i++;
             }
         }
+        if (!substituted && textValue is not null)
+            sb.Append(textValue);
+
         return sb.ToString();
     }
 
     private static bool IsDateTimePattern(string pattern)
     {
         string unquoted = Regex.Replace(pattern, "\"[^\"]*\"", "");
-        unquoted = Regex.Replace(unquoted, @"\[[^\]]*\]", "");
-        return unquoted.Any(c => c is 'y' or 'Y' or 'd' or 'D' or 'h' or 'H' or 's' or 'S') ||
+        bool hasElapsedUnit = false;
+        unquoted = Regex.Replace(unquoted, @"\[([^\]]*)\]", match =>
+        {
+            int slash = match.Index - 1;
+            while (slash >= 0 && unquoted[slash] == '\\')
+                slash--;
+            bool escaped = (match.Index - 1 - slash) % 2 != 0;
+            if (!escaped && ElapsedUnit(match.Groups[1].ValueSpan.Trim()) != DtTokenType.Literal)
+                hasElapsedUnit = true;
+            return "";
+        });
+        return hasElapsedUnit || unquoted.Any(c => c is 'y' or 'Y' or 'd' or 'D' or 'h' or 'H' or 's' or 'S') ||
                (unquoted.Contains('m', StringComparison.OrdinalIgnoreCase) && !unquoted.Contains('#') && !unquoted.Contains('0'));
     }
 

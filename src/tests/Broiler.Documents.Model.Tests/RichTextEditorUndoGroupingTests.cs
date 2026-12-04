@@ -23,6 +23,25 @@ public sealed class RichTextEditorUndoGroupingTests
             Assert.True(editor.TypeText(key.ToString()));
     }
 
+    [Fact]
+    public void Published_Paragraphs_And_Runs_Cannot_Change_A_Saved_Undo_Snapshot()
+    {
+        var editor = Editor("before", 6);
+        RichTextDocument original = editor.Document;
+        var paragraphs = Assert.IsAssignableFrom<IList<RichTextParagraph>>(original.Paragraphs);
+        var runs = Assert.IsAssignableFrom<IList<StyleRun>>(paragraphs[0].Runs);
+        Assert.True(editor.TypeText(" after"));
+
+        Assert.Throws<NotSupportedException>(() => paragraphs[0] = RichTextParagraph.Plain("changed"));
+        Assert.Throws<NotSupportedException>(() => runs[0] = new StyleRun(1, InlineStyle.Default));
+
+        Assert.True(editor.Undo());
+        Assert.Same(original, editor.Document);
+        RichTextParagraph restored = Assert.Single(editor.Document.Paragraphs);
+        Assert.Equal("before", restored.Text);
+        Assert.Equal(restored.Text.Length, Assert.Single(restored.Runs).Length);
+    }
+
     // ---- Typing ----
 
     [Fact]

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using Broiler.Documents.Model;
 using Broiler.Graphics.Color;
 using Broiler.Graphics.Geometry;
@@ -90,6 +91,11 @@ public sealed class DocumentPagePainter
     /// <paramref name="resolveImage"/> answers for it. A null answer means the image could not
     /// be decoded, and the box it would have filled is marked instead.
     /// </summary>
+    /// <remarks>
+    /// If painting throws, the caller owns any commands already appended and
+    /// should discard the incomplete page. Painting restores the clips and
+    /// transforms it has pushed before propagating the exception.
+    /// </remarks>
     public void Paint(LayoutPage page, DocumentPageBox box, BRenderList list, Func<InlineImage, BImageHandle?> resolveImage)
     {
         ArgumentNullException.ThrowIfNull(page);
@@ -239,15 +245,29 @@ public sealed class DocumentPagePainter
                 {
                     // BRenderList clips rectangles. Bounded horizontal strips keep
                     // every fill type inside the ellipse without a rectangular backdrop.
-                    const int strips = 128;
+                    const int strips = GradientGridSteps;
+                    bool usesGradientGrid = fill.Image is null && fill.Hatch is null &&
+                        fill.IsGradient && fill.Geometry != GradientGeometry.Linear;
+                    double stripHeight = shape.Bounds.Height / strips;
                     for (int i = 0; i < strips; i++)
                     {
                         double unit = 2 * (i + 0.5) / strips - 1;
                         double half = shape.Bounds.Width / 2 * Math.Sqrt(Math.Max(0, 1 - unit * unit));
                         list.PushClip(new BRect(shape.Bounds.Left + shape.Bounds.Width / 2 - half,
-                            shape.Bounds.Top + shape.Bounds.Height * i / strips, 2 * half, shape.Bounds.Height / strips));
-                        DrawFill(list, shape.Bounds, fill, resolveImage);
-                        list.PopClip();
+                            shape.Bounds.Top + i * stripHeight, 2 * half, stripHeight));
+                        try
+                        {
+                            // Only the matching grid row can contribute to
+                            // this clip. The other rows would be fully clipped.
+                            if (usesGradientGrid)
+                                DrawGradientGrid(list, shape.Bounds, fill, firstRow: i, endRow: i + 1);
+                            else
+                                DrawFill(list, shape.Bounds, fill, resolveImage);
+                        }
+                        finally
+                        {
+                            list.PopClip();
+                        }
                     }
                 }
             }
@@ -370,12 +390,10 @@ public sealed class DocumentPagePainter
 
                 double scale = piece.Font.Size / face.UnitsPerEm;
                 double x = piece.X, baseline = line.Top + line.Baseline - piece.Rise;
-                for (int i = 0; i < piece.Text.Length;)
+                foreach (Rune scalar in piece.Text.EnumerateRunes())
                 {
-                    int codepoint = char.ConvertToUtf32(piece.Text, i);
-                    string character = char.ConvertFromUtf32(codepoint);
-                    i += character.Length;
-                    foreach (var contour in font.GetGlyphContours(font.GetGlyphIndex(codepoint)))
+                    string character = scalar.ToString();
+                    foreach (var contour in font.GetGlyphContours(font.GetGlyphIndex(scalar.Value)))
                     {
                         BPoint[] points = [.. contour.Select(point => new BPoint(x + point.X * scale, baseline - point.Y * scale))];
                         foreach (BPoint point in points)
@@ -586,8 +604,8 @@ public sealed class DocumentPagePainter
         int start = 0;
         for (int i = 0; i <= text.Length;)
         {
-            int codepoint = i < text.Length ? char.ConvertToUtf32(text, i) : -1;
-            int length = codepoint > 0xFFFF ? 2 : 1;
+            Rune.DecodeFromUtf16(text.AsSpan(i), out Rune scalar, out int length);
+            int codepoint = length == 0 ? -1 : scalar.Value;
             if (codepoint >= 0 && !IsMissingGlyph(codepoint, font))
             {
                 i += length;
@@ -612,9 +630,9 @@ public sealed class DocumentPagePainter
 
     private static bool HasMissingGlyph(string text, TrueTypeFont font)
     {
-        for (int i = 0; i < text.Length; i += char.IsSurrogatePair(text, i) ? 2 : 1)
+        foreach (Rune scalar in text.EnumerateRunes())
         {
-            if (IsMissingGlyph(char.ConvertToUtf32(text, i), font))
+            if (IsMissingGlyph(scalar.Value, font))
                 return true;
         }
         return false;
@@ -678,8 +696,14 @@ public sealed class DocumentPagePainter
         if (length <= 0) return;
         double half = (width == 0 ? HairlineWidth : width) / 2;
         list.PushTransform(new BMatrix3x2(dx / length, dy / length, -dy / length, dx / length, start.X, start.Y));
-        list.FillRect(new BRect(0, -half, length, 2 * half), color);
-        list.PopTransform();
+        try
+        {
+            list.FillRect(new BRect(0, -half, length, 2 * half), color);
+        }
+        finally
+        {
+            list.PopTransform();
+        }
     }
 
     /// <summary>
@@ -827,15 +851,27 @@ public sealed class DocumentPagePainter
             if (borders.DiagonalDown.IsVisible)
             {
                 list.PushClip(bounds);
-                DrawStyledSegment(list, new BPoint(bounds.Left, bounds.Top), new BPoint(bounds.Right, bounds.Bottom), borders.DiagonalDown);
-                list.PopClip();
+                try
+                {
+                    DrawStyledSegment(list, new BPoint(bounds.Left, bounds.Top), new BPoint(bounds.Right, bounds.Bottom), borders.DiagonalDown);
+                }
+                finally
+                {
+                    list.PopClip();
+                }
             }
 
             if (borders.DiagonalUp.IsVisible)
             {
                 list.PushClip(bounds);
-                DrawStyledSegment(list, new BPoint(bounds.Left, bounds.Bottom), new BPoint(bounds.Right, bounds.Top), borders.DiagonalUp);
-                list.PopClip();
+                try
+                {
+                    DrawStyledSegment(list, new BPoint(bounds.Left, bounds.Bottom), new BPoint(bounds.Right, bounds.Top), borders.DiagonalUp);
+                }
+                finally
+                {
+                    list.PopClip();
+                }
             }
         }
 
@@ -850,6 +886,10 @@ public sealed class DocumentPagePainter
 
     private static void DrawCellBorders(BRenderList list, IReadOnlyList<LayoutCell> cells)
     {
+        if (!cells.Any(static cell => cell.Borders.Right.IsVisible || cell.Borders.Left.IsVisible ||
+            cell.Borders.Top.IsVisible || cell.Borders.Bottom.IsVisible))
+            return;
+
         for (int i = 0; i < cells.Count; i++)
         {
             LayoutCell cell = cells[i];
@@ -1154,65 +1194,70 @@ public sealed class DocumentPagePainter
 
         list.PushTransform(new BMatrix3x2(dx / length, dy / length, -dy / length, dx / length, start.X, start.Y));
 
-        switch (border.Style)
+        try
         {
-            case TableBorderStyle.Dashed:
-                double dash = Math.Max(3.0, width * 3.0);
-                double gap = Math.Max(2.0, width * 2.0);
-                double x = 0;
-                while (x < length)
-                {
-                    double w = Math.Min(dash, length - x);
-                    list.FillRect(new BRect(x, -half, w, width), border.Color);
-                    x += dash + gap;
-                }
-                break;
+            switch (border.Style)
+            {
+                case TableBorderStyle.Dashed:
+                    double dash = Math.Max(3.0, width * 3.0);
+                    double gap = Math.Max(2.0, width * 2.0);
+                    double x = 0;
+                    while (x < length)
+                    {
+                        double w = Math.Min(dash, length - x);
+                        list.FillRect(new BRect(x, -half, w, width), border.Color);
+                        x += dash + gap;
+                    }
+                    break;
 
-            case TableBorderStyle.Dotted:
-                double dot = Math.Max(1.0, width);
-                double dotGap = dot;
-                double xd = 0;
-                while (xd < length)
-                {
-                    double w = Math.Min(dot, length - xd);
-                    list.FillRect(new BRect(xd, -half, w, width), border.Color);
-                    xd += dot + dotGap;
-                }
-                break;
+                case TableBorderStyle.Dotted:
+                    double dot = Math.Max(1.0, width);
+                    double dotGap = dot;
+                    double xd = 0;
+                    while (xd < length)
+                    {
+                        double w = Math.Min(dot, length - xd);
+                        list.FillRect(new BRect(xd, -half, w, width), border.Color);
+                        xd += dot + dotGap;
+                    }
+                    break;
 
-            case TableBorderStyle.Double:
-                double stripe = width / 3.0;
-                list.FillRect(new BRect(0, -half, length, stripe), border.Color);
-                list.FillRect(new BRect(0, half - stripe, length, stripe), border.Color);
-                break;
+                case TableBorderStyle.Double:
+                    double stripe = width / 3.0;
+                    list.FillRect(new BRect(0, -half, length, stripe), border.Color);
+                    list.FillRect(new BRect(0, half - stripe, length, stripe), border.Color);
+                    break;
 
-            case TableBorderStyle.Groove:
-                double gh = width / 2.0;
-                list.FillRect(new BRect(0, -half, length, gh), Darken(border.Color));
-                list.FillRect(new BRect(0, 0, length, gh), Lighten(border.Color));
-                break;
+                case TableBorderStyle.Groove:
+                    double gh = width / 2.0;
+                    list.FillRect(new BRect(0, -half, length, gh), Darken(border.Color));
+                    list.FillRect(new BRect(0, 0, length, gh), Lighten(border.Color));
+                    break;
 
-            case TableBorderStyle.Ridge:
-                double rh = width / 2.0;
-                list.FillRect(new BRect(0, -half, length, rh), Lighten(border.Color));
-                list.FillRect(new BRect(0, 0, length, rh), Darken(border.Color));
-                break;
+                case TableBorderStyle.Ridge:
+                    double rh = width / 2.0;
+                    list.FillRect(new BRect(0, -half, length, rh), Lighten(border.Color));
+                    list.FillRect(new BRect(0, 0, length, rh), Darken(border.Color));
+                    break;
 
-            case TableBorderStyle.Inset:
-                list.FillRect(new BRect(0, -half, length, width), Darken(border.Color));
-                break;
+                case TableBorderStyle.Inset:
+                    list.FillRect(new BRect(0, -half, length, width), Darken(border.Color));
+                    break;
 
-            case TableBorderStyle.Outset:
-                list.FillRect(new BRect(0, -half, length, width), Lighten(border.Color));
-                break;
+                case TableBorderStyle.Outset:
+                    list.FillRect(new BRect(0, -half, length, width), Lighten(border.Color));
+                    break;
 
-            case TableBorderStyle.Solid:
-            default:
-                list.FillRect(new BRect(0, -half, length, width), border.Color);
-                break;
+                case TableBorderStyle.Solid:
+                default:
+                    list.FillRect(new BRect(0, -half, length, width), border.Color);
+                    break;
+            }
         }
-
-        list.PopTransform();
+        finally
+        {
+            list.PopTransform();
+        }
     }
 
     private static BColor Darken(BColor color, double factor = 0.6) =>
@@ -1277,38 +1322,45 @@ public sealed class DocumentPagePainter
         {
             var size = _images.MeasurePoints(image.Picture);
             list.Append(new BRenderCommand.PushClip(bounds));
-            foreach (var tile in FillGeometry.Tiles(image, bounds.Width, bounds.Height, size.Width, size.Height))
-                DrawShapeImage(list, image.Picture, new BRect(bounds.Left + tile.X, bounds.Top + tile.Y, tile.Width, tile.Height), resolveImage);
-            list.Append(new BRenderCommand.PopClip());
+            try
+            {
+                foreach (var tile in FillGeometry.Tiles(image, bounds.Width, bounds.Height, size.Width, size.Height))
+                    DrawShapeImage(list, image.Picture, new BRect(bounds.Left + tile.X, bounds.Top + tile.Y, tile.Width, tile.Height), resolveImage);
+            }
+            finally
+            {
+                list.Append(new BRenderCommand.PopClip());
+            }
             return;
         }
         if (fill.Hatch is HatchFill hatch)
         {
             list.Append(new BRenderCommand.PushClip(bounds));
-            if (!fill.Start.IsEmpty && fill.Start.A > 0) list.FillRect(bounds, fill.Start);
-            foreach (var stroke in FillGeometry.Hatching(hatch, bounds.Width, bounds.Height))
+            try
             {
-                double sx = stroke.X2 - stroke.X1, sy = stroke.Y2 - stroke.Y1;
-                double length = Math.Sqrt(sx * sx + sy * sy);
-                if (length < 0.001) continue;
-                double nx = -sy / length * 0.25, ny = sx / length * 0.25;
-                BPoint a = new(bounds.Left + stroke.X1 + nx, bounds.Top + stroke.Y1 + ny);
-                BPoint b = new(bounds.Left + stroke.X2 + nx, bounds.Top + stroke.Y2 + ny);
-                BPoint c = new(bounds.Left + stroke.X2 - nx, bounds.Top + stroke.Y2 - ny);
-                BPoint d = new(bounds.Left + stroke.X1 - nx, bounds.Top + stroke.Y1 - ny);
-                list.FillTriangle(a, b, c, hatch.Color); list.FillTriangle(a, c, d, hatch.Color);
+                if (!fill.Start.IsEmpty && fill.Start.A > 0) list.FillRect(bounds, fill.Start);
+                foreach (var stroke in FillGeometry.Hatching(hatch, bounds.Width, bounds.Height))
+                {
+                    double sx = stroke.X2 - stroke.X1, sy = stroke.Y2 - stroke.Y1;
+                    double length = Math.Sqrt(sx * sx + sy * sy);
+                    if (length < 0.001) continue;
+                    double nx = -sy / length * 0.25, ny = sx / length * 0.25;
+                    BPoint a = new(bounds.Left + stroke.X1 + nx, bounds.Top + stroke.Y1 + ny);
+                    BPoint b = new(bounds.Left + stroke.X2 + nx, bounds.Top + stroke.Y2 + ny);
+                    BPoint c = new(bounds.Left + stroke.X2 - nx, bounds.Top + stroke.Y2 - ny);
+                    BPoint d = new(bounds.Left + stroke.X1 - nx, bounds.Top + stroke.Y1 - ny);
+                    list.FillTriangle(a, b, c, hatch.Color); list.FillTriangle(a, c, d, hatch.Color);
+                }
             }
-            list.Append(new BRenderCommand.PopClip());
+            finally
+            {
+                list.Append(new BRenderCommand.PopClip());
+            }
             return;
         }
         if (fill.Geometry != GradientGeometry.Linear && fill.IsGradient)
         {
-            const int count = 128;
-            double w = bounds.Width / count, h = bounds.Height / count;
-            for (int y = 0; y < count; y++)
-                for (int x = 0; x < count; x++)
-                    list.FillRect(new BRect(bounds.Left + x * w, bounds.Top + y * h, w, h),
-                        fill.ColorAt((x + 0.5) * w, (y + 0.5) * h, bounds.Width, bounds.Height));
+            DrawGradientGrid(list, bounds, fill, firstRow: 0, endRow: GradientGridSteps);
             return;
         }
 
@@ -1339,48 +1391,66 @@ public sealed class DocumentPagePainter
         if (diagonal)
             list.Append(new BRenderCommand.PushClip(bounds));
 
-        // Opaque bands overlap by half a point, so no seam shows between them.
-        // Translucent ones must not: where two overlap the colour is laid down
-        // twice, and a fade from transparent draws as stripes.
-        double overlap = fill.Start.A == 255 && fill.End.A == 255 ? 0.5 : 0;
-        for (int i = 0; i < bands; i++)
+        try
         {
-            BColor color = fill.ColorAt((double)i / (bands - 1));
-            double from = (-extent / 2) + (step * i);
-            double to = from + step + overlap;
-
-            if (!diagonal)
+            // Opaque bands overlap by half a point, so no seam shows between them.
+            // Translucent ones must not: where two overlap the colour is laid down
+            // twice, and a fade from transparent draws as stripes.
+            double overlap = fill.Start.A == 255 && fill.End.A == 255 ? 0.5 : 0;
+            for (int i = 0; i < bands; i++)
             {
-                // Along an axis, the strip is a rectangle: measured from the
-                // side the gradient starts at, which is the far one when the
-                // angle points back along the axis.
-                double near = dx != 0 ? bounds.Width / 2 : bounds.Height / 2;
-                double sign = dx + dy;
-                double a = sign > 0 ? near + from : near - to;
-                double b = sign > 0 ? near + to : near - from;
-                a = Math.Max(0, a);
-                b = Math.Min(2 * near, b);
-                if (b <= a)
+                BColor color = fill.ColorAt((double)i / (bands - 1));
+                double from = (-extent / 2) + (step * i);
+                double to = from + step + overlap;
+
+                if (!diagonal)
+                {
+                    // Along an axis, the strip is a rectangle: measured from the
+                    // side the gradient starts at, which is the far one when the
+                    // angle points back along the axis.
+                    double near = dx != 0 ? bounds.Width / 2 : bounds.Height / 2;
+                    double sign = dx + dy;
+                    double a = sign > 0 ? near + from : near - to;
+                    double b = sign > 0 ? near + to : near - from;
+                    a = Math.Max(0, a);
+                    b = Math.Min(2 * near, b);
+                    if (b <= a)
+                        continue;
+
+                    list.FillRect(
+                        dx != 0
+                            ? new BRect(bounds.Left + a, bounds.Top, b - a, bounds.Height)
+                            : new BRect(bounds.Left, bounds.Top + a, bounds.Width, b - a),
+                        color);
                     continue;
+                }
 
-                list.FillRect(
-                    dx != 0
-                        ? new BRect(bounds.Left + a, bounds.Top, b - a, bounds.Height)
-                        : new BRect(bounds.Left, bounds.Top + a, bounds.Width, b - a),
-                    color);
-                continue;
+                BPoint p1 = new(centerX + (dx * from) + (dy * reach), centerY + (dy * from) - (dx * reach));
+                BPoint p2 = new(centerX + (dx * to) + (dy * reach), centerY + (dy * to) - (dx * reach));
+                BPoint p3 = new(centerX + (dx * to) - (dy * reach), centerY + (dy * to) + (dx * reach));
+                BPoint p4 = new(centerX + (dx * from) - (dy * reach), centerY + (dy * from) + (dx * reach));
+                list.FillTriangle(p1, p2, p3, color);
+                list.FillTriangle(p1, p3, p4, color);
             }
-
-            BPoint p1 = new(centerX + (dx * from) + (dy * reach), centerY + (dy * from) - (dx * reach));
-            BPoint p2 = new(centerX + (dx * to) + (dy * reach), centerY + (dy * to) - (dx * reach));
-            BPoint p3 = new(centerX + (dx * to) - (dy * reach), centerY + (dy * to) + (dx * reach));
-            BPoint p4 = new(centerX + (dx * from) - (dy * reach), centerY + (dy * from) + (dx * reach));
-            list.FillTriangle(p1, p2, p3, color);
-            list.FillTriangle(p1, p3, p4, color);
         }
+        finally
+        {
+            if (diagonal)
+                list.Append(new BRenderCommand.PopClip());
+        }
+    }
 
-        if (diagonal)
-            list.Append(new BRenderCommand.PopClip());
+    private const int GradientGridSteps = 128;
+
+    private static void DrawGradientGrid(BRenderList list, BRect bounds, ShapeFill fill, int firstRow, int endRow)
+    {
+        double w = bounds.Width / GradientGridSteps, h = bounds.Height / GradientGridSteps;
+        for (int y = firstRow; y < endRow; y++)
+        {
+            for (int x = 0; x < GradientGridSteps; x++)
+                list.FillRect(new BRect(bounds.Left + x * w, bounds.Top + y * h, w, h),
+                    fill.ColorAt((x + 0.5) * w, (y + 0.5) * h, bounds.Width, bounds.Height));
+        }
     }
 
     private void DrawLine(BRenderList list, LayoutLine line, Func<InlineImage, BImageHandle?> resolveImage)
@@ -1406,8 +1476,14 @@ public sealed class DocumentPagePainter
             ? (line.Top, clipHeight)
             : (line.Top - line.Height, line.Height * 3);
         list.PushClip(new BRect(left, top, Math.Max(1, right - left), height));
-        DrawLineContents(list, line, resolveImage);
-        list.PopClip();
+        try
+        {
+            DrawLineContents(list, line, resolveImage);
+        }
+        finally
+        {
+            list.PopClip();
+        }
     }
 
     private void DrawLineContents(BRenderList list, LayoutLine line, Func<InlineImage, BImageHandle?> resolveImage)
@@ -1477,8 +1553,14 @@ public sealed class DocumentPagePainter
                 // and nothing else.
                 double slant = _settings.ObliqueSlant;
                 list.PushTransform(new BMatrix3x2(1, 0, -slant, 1, slant * pieceBaseline, 0));
-                DrawRun(list, piece, run, originY, pieceBaseline);
-                list.PopTransform();
+                try
+                {
+                    DrawRun(list, piece, run, originY, pieceBaseline);
+                }
+                finally
+                {
+                    list.PopTransform();
+                }
             }
             else
             {

@@ -77,6 +77,38 @@ public sealed class DocumentLayoutSheetPrintingTests
     }
 
     [Fact]
+    public void A_Sheet_Strip_Preserves_Row_Properties_And_Explicit_Cell_Wrapping()
+    {
+        var document = Sheet([40, 100, 100], printsSheets: true, ["words that cannot fit", null, "last"]);
+        var row = new TableRow([new TableCell(0, 1, 0).WithWrapText(true), new TableCell(1, 1, 2)],
+            isHidden: true, outlineLevel: 2, isCollapsed: true);
+        document = document.WithTables([new DocumentTable(0, 2, [row], [40, 100, 100], keepTogether: true)]);
+
+        RichTextDocument strips = SheetPrinting.Lay(document, Letter.ContentWidthPoints, out _);
+        DocumentTable table = Assert.Single(strips.Tables);
+        TableRow placed = Assert.Single(table.Rows);
+        TableCell wrapped = Assert.Single(placed.Cells, cell => cell.ColumnIndex == 0);
+
+        Assert.True(table.KeepTogether);
+        Assert.True(placed.IsHidden);
+        Assert.Equal(2, placed.OutlineLevel);
+        Assert.True(placed.IsCollapsed);
+        Assert.True(wrapped.WrapText);
+        Assert.Equal(1, wrapped.ColumnSpan);
+    }
+
+    [Fact]
+    public void A_Sheet_With_Overlapping_Paragraph_Ranges_Is_Left_Intact()
+    {
+        var document = Sheet([300, 300], printsSheets: true, ["shared", "other"]);
+        document = document.WithTables([new DocumentTable(0, 2,
+            [new TableRow([new TableCell(0, 1, 0), new TableCell(0, 1, 1)])], [300, 300])]);
+
+        Assert.Same(document, SheetPrinting.Lay(document, Letter.ContentWidthPoints, out int[]? origins));
+        Assert.Null(origins);
+    }
+
+    [Fact]
     public void Text_Runs_On_Over_Empty_Cells_Instead_Of_Wrapping()
     {
         const string Long = "sub/lastname1 firstname1";

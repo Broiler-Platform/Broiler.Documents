@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
 using Broiler.Graphics.Color;
@@ -97,7 +98,7 @@ public sealed class SpreadsheetRow
     public SpreadsheetRow(int rowIndex, IReadOnlyList<SpreadsheetCell> cells, double? height = null, bool hidden = false, int outlineLevel = 0, bool collapsed = false)
     {
         RowIndex = Math.Max(0, rowIndex);
-        Cells = cells ?? [];
+        Cells = cells is null ? ImmutableArray<SpreadsheetCell>.Empty : ImmutableArray.CreateRange(cells);
         Height = height;
         Hidden = hidden;
         OutlineLevel = Math.Clamp(outlineLevel, 0, 8);
@@ -154,7 +155,11 @@ public sealed class SpreadsheetWorksheet
     public IReadOnlyList<double> ColumnWidths { get; }
 
     /// <summary>Column properties (widths, hidden, outline levels).</summary>
-    public IReadOnlyList<SpreadsheetColumn>? Columns { get; init; }
+    public IReadOnlyList<SpreadsheetColumn>? Columns
+    {
+        get;
+        init => field = value is null ? null : ImmutableArray.CreateRange(value);
+    }
 
     /// <summary>Whether summary rows are positioned below detail rows in outlines (default true).</summary>
     public bool SummaryRowsBelow { get; init; } = true;
@@ -181,10 +186,18 @@ public sealed class SpreadsheetWorksheet
     public bool HasSplit => SplitRows > 0 || SplitColumns > 0;
 
     /// <summary>Conditional formatting rules applied to this worksheet.</summary>
-    public IReadOnlyList<ConditionalFormat>? ConditionalFormats { get; init; }
+    public IReadOnlyList<ConditionalFormat>? ConditionalFormats
+    {
+        get;
+        init => field = value is null ? null : ImmutableArray.CreateRange(value);
+    }
 
     /// <summary>Data validation rules applied to this worksheet.</summary>
-    public IReadOnlyList<DataValidation>? DataValidations { get; init; }
+    public IReadOnlyList<DataValidation>? DataValidations
+    {
+        get;
+        init => field = value is null ? null : ImmutableArray.CreateRange(value);
+    }
 
     /// <summary>AutoFilter configuration applied to this worksheet.</summary>
     public SpreadsheetAutoFilter? AutoFilter { get; init; }
@@ -217,8 +230,8 @@ public sealed class SpreadsheetWorksheet
     public SpreadsheetWorksheet(string name, IReadOnlyList<SpreadsheetRow> rows, IReadOnlyList<double>? columnWidths = null)
     {
         Name = string.IsNullOrWhiteSpace(name) ? "Sheet1" : name.Trim();
-        Rows = rows ?? [];
-        ColumnWidths = columnWidths ?? [];
+        Rows = rows is null ? ImmutableArray<SpreadsheetRow>.Empty : ImmutableArray.CreateRange(rows);
+        ColumnWidths = columnWidths is null ? ImmutableArray<double>.Empty : ImmutableArray.CreateRange(columnWidths);
     }
 
     /// <summary>Gets the cell at the specified 0-based row and column coordinate, or null if not found.</summary>
@@ -255,8 +268,8 @@ public sealed class SpreadsheetWorkbook
     public SpreadsheetWorkbook(IReadOnlyList<SpreadsheetWorksheet> sheets)
     {
         Sheets = sheets is null || sheets.Count == 0
-            ? [new SpreadsheetWorksheet("Sheet1", [])]
-            : [.. sheets];
+            ? ImmutableArray.Create(new SpreadsheetWorksheet("Sheet1", []))
+            : ImmutableArray.CreateRange(sheets);
     }
 
     /// <summary>Gets the worksheet with the specified name (case-insensitive), or null if not found.</summary>
@@ -413,11 +426,25 @@ public sealed class SpreadsheetWorkbook
             var rows = new List<SpreadsheetRow>();
             for (int i = 0; i < document.Paragraphs.Count; i++)
             {
-                string text = document.Paragraphs[i].Text;
+                RichTextParagraph paragraph = document.Paragraphs[i];
                 var cell = new SpreadsheetCell(
                     new CellAddress(i, 0),
-                    CellValue.Parse(text),
-                    cachedText: text);
+                    CellValue.Parse(paragraph.Text),
+                    cachedText: paragraph.Text)
+                {
+                    Alignment = paragraph.Style.Alignment,
+                    // The cell has one font for its entire value. A mixed
+                    // paragraph cannot be represented by its first run's font.
+                    Font = paragraph.Runs.Count switch
+                    {
+                        0 => paragraph.MarkStyle,
+                        1 => paragraph.Runs[0].Style,
+                        _ => InlineStyle.Default,
+                    },
+                    Hyperlink = paragraph.Runs.Count == 1 && paragraph.Runs[0].Style.IsLink
+                        ? new CellHyperlink(paragraph.Runs[0].Style.LinkHref!)
+                        : null,
+                };
                 rows.Add(new SpreadsheetRow(i, [cell]));
             }
             return new SpreadsheetWorkbook([new SpreadsheetWorksheet("Sheet1", rows)]);
@@ -454,7 +481,8 @@ public sealed class SpreadsheetWorkbook
                         int pIdx = tCell.ParagraphIndex + p;
                         if (pIdx < document.ParagraphCount)
                         {
-                            if (sb.Length > 0) sb.Append('\n');
+                            if (p > 0)
+                                sb.Append('\n');
                             sb.Append(document.Paragraphs[pIdx].Text);
                         }
                     }

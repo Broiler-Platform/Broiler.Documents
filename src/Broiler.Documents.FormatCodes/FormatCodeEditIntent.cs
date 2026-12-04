@@ -191,7 +191,7 @@ public static class FormatCodeEditValidator
 
         if (delta.SetLink && delta.LinkHref is string href)
         {
-            if (href.Length > limits.MaxLinkCharacters || ContainsControl(href) || !IsAllowedLink(href))
+            if (href.Length > limits.MaxLinkCharacters || ContainsControl(href) || ContainsUnpairedSurrogate(href) || !IsAllowedLink(href))
                 return FormatCodeEditValidationResult.Invalid("FCEDIT022");
         }
 

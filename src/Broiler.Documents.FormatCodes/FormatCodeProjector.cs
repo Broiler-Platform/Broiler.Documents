@@ -21,6 +21,7 @@ public sealed class FormatCodeProjector
         ValidateOptions(options);
 
         var builder = new ProjectionBuilder(document, options, cancellationToken);
+        Dictionary<int, List<int>> shapeIndices = IndexShapes(document, options, cancellationToken);
         for (int paragraphIndex = 0; paragraphIndex < document.ParagraphCount; paragraphIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -30,7 +31,8 @@ public sealed class FormatCodeProjector
             var paragraphRange = new RichTextRange(paragraphStart, paragraphEnd);
 
             EmitParagraphStyle(builder, paragraph.Style, paragraphStart, paragraphRange);
-            EmitAnchoredShapes(builder, document, paragraphIndex, paragraphStart);
+            if (shapeIndices.TryGetValue(paragraphIndex, out List<int>? shapes))
+                EmitAnchoredShapes(builder, document, shapes, paragraphStart);
 
             InlineStyle previousStyle = InlineStyle.Default;
             RichTextRange previousRange = RichTextRange.Caret(paragraphStart);
@@ -301,8 +303,17 @@ public sealed class FormatCodeProjector
         {
             builder.CancellationToken.ThrowIfCancellationRequested();
             int literalStart = offset;
+            int remaining = builder.RemainingOutputCharacters;
             while (offset < end && !RequiresSpecialToken(text, offset))
+            {
+                int scanned = offset - literalStart;
+                if (scanned == remaining)
+                    throw builder.OutputLimitException();
+                if ((scanned & 1023) == 0)
+                    builder.CancellationToken.ThrowIfCancellationRequested();
+
                 offset++;
+            }
 
             if (offset > literalStart)
             {
@@ -497,22 +508,38 @@ public sealed class FormatCodeProjector
         RichTextRange range) =>
         new(property, new ReplaceFormatCodeTextIntent(range, string.Empty));
 
+    private static Dictionary<int, List<int>> IndexShapes(RichTextDocument document, FormatCodeProjectionOptions options,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (document.Shapes.Count > options.MaxTokens)
+            throw new FormatCodeProjectionLimitException($"Token count exceeds limit {options.MaxTokens}.");
+
+        var anchors = new Dictionary<int, List<int>>();
+        for (int i = 0; i < document.Shapes.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int paragraph = Math.Clamp(document.Shapes[i].ParagraphIndex, 0, document.ParagraphCount - 1);
+            if (!anchors.TryGetValue(paragraph, out List<int>? indices))
+            {
+                indices = [];
+                anchors.Add(paragraph, indices);
+            }
+            indices.Add(i);
+        }
+        return anchors;
+    }
+
     private static void EmitAnchoredShapes(
         ProjectionBuilder builder,
         RichTextDocument document,
-        int paragraphIndex,
+        List<int> shapeIndices,
         RichTextPosition paragraphStart)
     {
-        if (document.Shapes.Count == 0)
-            return;
-
         var anchorRange = RichTextRange.Caret(paragraphStart);
-        for (int shapeIndex = 0; shapeIndex < document.Shapes.Count; shapeIndex++)
+        foreach (int shapeIndex in shapeIndices)
         {
             DocumentShape shape = document.Shapes[shapeIndex];
-            int anchoredParagraph = Math.Clamp(shape.ParagraphIndex, 0, document.ParagraphCount - 1);
-            if (anchoredParagraph != paragraphIndex)
-                continue;
 
             bool isSelected = ReferenceEquals(shape, builder.Options.SelectedShape);
             string displayText;
@@ -525,14 +552,14 @@ public sealed class FormatCodeProjector
             else if (shape.IsTextFrame)
             {
                 displayText = isSelected
-                    ? FormatShapeTag("Text Box", shape, builder.Options)
+                    ? FormatShapeTag("Text Box", shape, builder)
                     : "[Text Box]";
             }
             else
             {
                 string kind = $"Shape {shape.Geometry}";
                 displayText = isSelected
-                    ? FormatShapeTag(kind, shape, builder.Options)
+                    ? FormatShapeTag(kind, shape, builder)
                     : $"[{kind}]";
             }
 
@@ -573,7 +600,7 @@ public sealed class FormatCodeProjector
         return sb.ToString();
     }
 
-    private static string FormatShapeTag(string tag, DocumentShape shape, FormatCodeProjectionOptions options)
+    private static string FormatShapeTag(string tag, DocumentShape shape, ProjectionBuilder builder)
     {
         var sb = new StringBuilder();
         sb.Append('[').Append(tag).Append(' ')
@@ -581,16 +608,47 @@ public sealed class FormatCodeProjector
             .Append(" pt; wrap=").Append(shape.Wrap);
         if (shape.Paragraphs.Count > 0)
         {
-            string preview = SingleLine(string.Join(" ", shape.Paragraphs.Select(p => p.Text))).Trim();
+            string preview = PreviewShapeText(shape.Paragraphs, builder.CancellationToken);
             if (preview.Length > 0)
-            {
-                if (preview.Length > 80)
-                    preview = preview[..80] + "…";
-                sb.Append("; text=\"").Append(EscapeQuoted(preview, options)).Append('"');
-            }
+                sb.Append("; text=\"").Append(EscapeQuoted(preview, builder.Options)).Append('"');
         }
         sb.Append(']');
         return sb.ToString();
+    }
+
+    private static string PreviewShapeText(IReadOnlyList<RichTextParagraph> paragraphs, CancellationToken cancellationToken)
+    {
+        const int limit = 80;
+        var prefix = new StringBuilder(limit + 1);
+        foreach (RichTextParagraph paragraph in paragraphs)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (prefix.Length is > 0 and <= limit)
+                prefix.Append(' ');
+
+            string text = paragraph.Text;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if ((i & 1023) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                char current = text[i] is '\r' or '\n' or '\t' ? ' ' : text[i];
+                bool whitespace = char.IsWhiteSpace(current);
+                if (prefix.Length == 0 && whitespace)
+                    continue;
+                if (prefix.Length <= limit)
+                    prefix.Append(current);
+
+                // Only a nonwhitespace character beyond the cutoff means
+                // the preview needs an ellipsis after trimming.
+                if (prefix.Length > limit && !whitespace)
+                {
+                    int length = char.IsSurrogatePair(prefix[limit - 1], prefix[limit]) ? limit - 1 : limit;
+                    return prefix.ToString(0, length) + "…";
+                }
+            }
+        }
+        return prefix.ToString().TrimEnd();
     }
 
     private static string FormatDimension(double? value) =>
@@ -746,6 +804,11 @@ public sealed class FormatCodeProjector
 
         public CancellationToken CancellationToken { get; } = cancellationToken;
 
+        public int RemainingOutputCharacters => Options.MaxOutputCharacters - _text.Length;
+
+        public FormatCodeProjectionLimitException OutputLimitException() =>
+            new($"Projected text exceeds limit {Options.MaxOutputCharacters} UTF-16 characters.");
+
         public void AddToken(
             FormatCodeTokenKind kind,
             string displayText,
@@ -758,11 +821,8 @@ public sealed class FormatCodeProjector
             CancellationToken.ThrowIfCancellationRequested();
             if (_tokens.Count >= Options.MaxTokens)
                 throw new FormatCodeProjectionLimitException($"Token count exceeds limit {Options.MaxTokens}.");
-            if (displayText.Length > Options.MaxOutputCharacters - _text.Length)
-            {
-                throw new FormatCodeProjectionLimitException(
-                    $"Projected text exceeds limit {Options.MaxOutputCharacters} UTF-16 characters.");
-            }
+            if (displayText.Length > RemainingOutputCharacters)
+                throw OutputLimitException();
 
             int start = _text.Length;
             _text.Append(displayText);

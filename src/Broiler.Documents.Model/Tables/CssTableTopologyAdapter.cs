@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Broiler.Documents.Model.Tables;
 
@@ -59,28 +60,23 @@ public static class CssTableTopologyAdapter
     {
         ArgumentNullException.ThrowIfNull(rows);
 
-        var rowList = new List<List<CssCellDescriptor<TCell>>>();
-        foreach (var r in rows)
-        {
-            rowList.Add(r is List<CssCellDescriptor<TCell>> l ? l : [.. r]);
-        }
-
-        if (rowList.Count == 0)
-            return TableTopologyMap<TCell>.CreateEmpty();
-
-        int statedRowCount = rowList.Count;
+        int statedRowCount = 0;
         var occupiedSlots = new HashSet<long>();
         var placements = new List<(int Row, int Column, int RowSpan, int ColumnSpan, TCell Cell)>();
         int maxCol = 0;
+        int remainingDescriptors = TableTopologyLimits.MaxSlots;
+        int remainingCoverage = TableTopologyLimits.MaxSlots;
 
-        for (int r = 0; r < rowList.Count && r < TableTopologyLimits.MaxRows; r++)
+        foreach (var row in rows.Take(TableTopologyLimits.MaxRows))
         {
-            var row = rowList[r];
+            if (remainingDescriptors == 0 || remainingCoverage == 0)
+                break;
+            int r = statedRowCount++;
             int c = 0;
 
-            for (int i = 0; i < row.Count; i++)
+            foreach (var descriptor in row.Take(remainingDescriptors))
             {
-                var descriptor = row[i];
+                remainingDescriptors--;
                 if (descriptor.Cell is null)
                     continue;
 
@@ -91,8 +87,11 @@ public static class CssTableTopologyAdapter
                     if (c < TableTopologyLimits.MaxColumns && !occupiedSlots.Contains(Key(r, c)))
                     {
                         occupiedSlots.Add(Key(r, c));
+                        remainingCoverage--;
                         c++;
                     }
+                    if (remainingCoverage == 0)
+                        break;
                     continue;
                 }
 
@@ -117,24 +116,22 @@ public static class CssTableTopologyAdapter
                 finalRs = boundedRs;
                 finalCs = boundedCs;
 
+                int area = finalRs * finalCs;
+                if (area > remainingCoverage)
+                    return TableTopologyMap<TCell>.Build(statedRowCount, maxCol, placements);
+                remainingCoverage -= area;
                 placements.Add((r, c, finalRs, finalCs, descriptor.Cell));
 
                 for (int ro = 0; ro < finalRs; ro++)
                 {
-                    if (occupiedSlots.Count >= TableTopologyLimits.MaxSlots)
-                        break;
-
                     for (int co = 0; co < finalCs; co++)
-                    {
-                        if (occupiedSlots.Count >= TableTopologyLimits.MaxSlots)
-                            break;
-
                         occupiedSlots.Add(Key(r + ro, c + co));
-                    }
                 }
 
                 c += finalCs;
                 maxCol = Math.Max(maxCol, c);
+                if (remainingCoverage == 0)
+                    break;
             }
         }
 

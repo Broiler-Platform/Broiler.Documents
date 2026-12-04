@@ -93,6 +93,16 @@ public sealed class DocumentMetadataTests
 public sealed class DocumentTimestampTests
 {
     [Theory]
+    [InlineData("2026-11-30T12:34:56.1234567Z")]
+    [InlineData("2026-11-30T12:34:56.125+05:30")]
+    [InlineData("2026-11-30T12:34:56.5")]
+    public void W3cdtf_Writing_Preserves_Representable_Fractional_Seconds(string timestamp)
+    {
+        Assert.True(DocumentTimestamp.TryParse(timestamp, out DocumentDate date));
+        Assert.Equal(timestamp, DocumentTimestamp.ToW3cdtf(date));
+    }
+
+    [Theory]
     [InlineData("2026-09-04T08:30:00Z")]
     [InlineData("2026-09-04T08:30:00+02:00")]
     [InlineData("2026-09-04T08:30:00-05:00")]

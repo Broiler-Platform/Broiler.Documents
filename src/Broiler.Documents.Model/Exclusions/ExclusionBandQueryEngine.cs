@@ -12,6 +12,7 @@ namespace Broiler.Documents.Model.Exclusions;
 public sealed class ExclusionBandQueryEngine
 {
     private readonly List<ExclusionObstacle> _obstacles;
+    private ExclusionObstacle[]? _obstaclesByTop;
     private int _nextSequence;
 
     /// <summary>Epsilon tolerance used for float comparisons and touching edge detection.</summary>
@@ -26,6 +27,7 @@ public sealed class ExclusionBandQueryEngine
     public ExclusionBandQueryEngine()
     {
         _obstacles = [];
+        Obstacles = _obstacles.AsReadOnly();
         _nextSequence = 0;
     }
 
@@ -34,6 +36,7 @@ public sealed class ExclusionBandQueryEngine
         EpsilonTolerance = epsilonTolerance;
         HairlineTolerance = hairlineTolerance;
         _obstacles = [];
+        Obstacles = _obstacles.AsReadOnly();
         _nextSequence = 0;
         foreach (var obstacle in obstacles)
             Add(obstacle);
@@ -42,6 +45,7 @@ public sealed class ExclusionBandQueryEngine
     private ExclusionBandQueryEngine(List<ExclusionObstacle> obstacles, int nextSequence, double epsilonTolerance, double hairlineTolerance)
     {
         _obstacles = obstacles;
+        Obstacles = _obstacles.AsReadOnly();
         _nextSequence = nextSequence;
         EpsilonTolerance = epsilonTolerance;
         HairlineTolerance = hairlineTolerance;
@@ -57,7 +61,7 @@ public sealed class ExclusionBandQueryEngine
     public int Count => _obstacles.Count;
 
     /// <summary>Current list of registered obstacles.</summary>
-    public IReadOnlyList<ExclusionObstacle> Obstacles => _obstacles;
+    public IReadOnlyList<ExclusionObstacle> Obstacles { get; }
 
     /// <summary>
     /// Registers an obstacle. If the obstacle bounds are invalid or wrap kind is None, the obstacle is ignored.
@@ -78,12 +82,14 @@ public sealed class ExclusionBandQueryEngine
         {
             MinimumSideRoom = obstacle.MinimumSideRoom,
         });
+        _obstaclesByTop = null;
     }
 
     /// <summary>Clears all obstacles from the engine.</summary>
     public void Clear()
     {
         _obstacles.Clear();
+        _obstaclesByTop = null;
         _nextSequence = 0;
     }
 
@@ -144,8 +150,8 @@ public sealed class ExclusionBandQueryEngine
     }
 
     /// <summary>
-    /// Document layout clearance: finds the deepest bottom edge (maximum Bottom)
-    /// among intersecting obstacles, pushing the line completely below them.
+    /// Document layout clearance: moves below each intersecting obstacle until
+    /// the line fits without intersecting the next obstacle.
     /// </summary>
     public double DeepestLowerEdge(
         double top,
@@ -174,17 +180,26 @@ public sealed class ExclusionBandQueryEngine
 
         double tol = tolerance ?? EpsilonTolerance;
         double sliceHeight = Math.Max(height, HairlineTolerance);
-        double sliceBottom = top + sliceHeight;
         double moved = top;
-
-        foreach (var obs in _obstacles)
+        if (_obstaclesByTop is null)
         {
+            _obstaclesByTop = _obstacles.ToArray();
+            Array.Sort(_obstaclesByTop, static (left, right) => left.Top.CompareTo(right.Top));
+        }
+
+        // If a line cannot reach an obstacle at this height, it cannot reach
+        // any obstacle with a greater top edge either.
+        foreach (var obs in _obstaclesByTop)
+        {
+            double sliceBottom = moved + sliceHeight;
+            if (obs.Top + tol >= sliceBottom)
+                break;
             if (obs.WrapKind == ObstacleWrapKind.SideRestricted && !includeSideRestricted)
                 continue;
             if (obs.Right <= spanLeft + tol || obs.Left >= spanRight - tol)
                 continue;
 
-            if (obs.IntersectsY(moved, sliceBottom - top + moved, tol) && obs.Bottom > moved)
+            if (obs.IntersectsY(moved, sliceBottom, tol) && obs.Bottom > moved)
                 moved = obs.Bottom;
         }
 

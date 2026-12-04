@@ -55,6 +55,51 @@ public sealed class ParagraphPageBreakTests
     }
 
     [Fact]
+    public void Multiline_Insertion_Preserves_Breaks_And_Rebases_Existing_Markers()
+    {
+        var style = ParagraphStyle.Default with
+        {
+            PageBreakBefore = true,
+            ColumnBreakBefore = true,
+            SoftPageBreakBefore = 3,
+            SoftPageMarkerOffsets = [1, 4],
+            Alignment = TextAlignment.Center,
+            List = new ListReference(ListDefinition.PlainNumbers, 0, 7),
+        };
+        var source = RichTextDocument.FromParagraphs([RichTextParagraph.Create("abcdef", InlineStyle.Default, style)]);
+
+        RichTextDocument result = source.InsertText(source.PositionAt(0, 2), "x\ny\nz").Document;
+
+        Assert.Equal(["abx", "y", "zcdef"], result.Paragraphs.Select(paragraph => paragraph.Text));
+        Assert.True(result.Paragraphs[0].Style.PageBreakBefore);
+        Assert.True(result.Paragraphs[0].Style.ColumnBreakBefore);
+        Assert.Equal(3, result.Paragraphs[0].Style.SoftPageBreakBefore);
+        Assert.Equal(7, result.Paragraphs[0].Style.List?.RestartAt);
+        Assert.Equal(1, Assert.Single(result.Paragraphs[0].Style.SoftPageMarkerOffsets));
+        Assert.True(result.Paragraphs[1].Style.SoftPageMarkerOffsets.IsDefaultOrEmpty);
+        Assert.Equal(3, Assert.Single(result.Paragraphs[2].Style.SoftPageMarkerOffsets));
+        Assert.All(result.Paragraphs.Skip(1), paragraph =>
+        {
+            Assert.False(paragraph.Style.PageBreakBefore);
+            Assert.False(paragraph.Style.ColumnBreakBefore);
+            Assert.Equal(0, paragraph.Style.SoftPageBreakBefore);
+            Assert.Null(paragraph.Style.List?.RestartAt);
+            Assert.Equal(TextAlignment.Center, paragraph.Style.Alignment);
+        });
+    }
+
+    [Fact]
+    public void Merging_At_An_Out_Of_Range_Index_Keeps_The_Document_And_Clamps_The_Caret()
+    {
+        var source = RichTextDocument.FromPlainText("first\nend");
+
+        RichTextEditResult result = source.MergeParagraphs(int.MaxValue);
+
+        Assert.Same(source, result.Document);
+        Assert.Equal(source.PositionAt(1, 3), result.Caret);
+    }
+
+    [Fact]
     public void Merging_Keeps_The_First_Paragraph_Break_And_Discards_The_Second()
     {
         // Two paragraphs becoming one leaves one start, and it is the first

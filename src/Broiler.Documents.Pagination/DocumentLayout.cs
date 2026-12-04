@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using Broiler.Documents.Model;
 using Broiler.Documents.Model.Text;
 using Broiler.Graphics.Color;
@@ -15,46 +16,30 @@ namespace Broiler.Documents.Pagination;
 /// Turns a <see cref="RichTextDocument"/> into positioned lines on pages.
 /// </summary>
 /// <remarks>
-/// <para>
-/// <b>What this is.</b> A deterministic paragraph layout: word wrapping,
-/// alignment, indents, list markers, line and paragraph spacing, inline images,
-/// tables, and pagination. It measures through <see cref="BTextMeasurer"/>,
-/// which is the same path the renderer advances its pen along, so what was
-/// measured is what gets drawn.
-/// </para>
-/// <para>
-/// <b>What this is not.</b> It is not a word processor's layout engine and does
-/// not try to be one. There is no hyphenation, kerning, or bidirectional
-/// reordering here - mostly because the document model has no way to express
-/// them, so there is nothing to lay out. A footnote is set at the foot of the
-/// page its citation is on and is not split across pages; endnotes follow the
-/// body. A table row
-/// breaks across a page cell by cell unless it says it may not, or holds a cell
-/// that spans rows; a nested table also keeps the safe cuts its rows permit. Text
-/// columns are filled one after the
-/// other. A section's columns are balanced where the next section follows on
-/// the same page, as Word and LibreOffice balance them, a table row moving as
-/// one piece, unless the section holds a column break there; the page's own
-/// columns, and the last section's, are not, so the last page of a two-column
-/// document can end with a full first column beside an empty second. A wrapping shape is measured as
-/// though every column were the first. The shared paginator the PDF
-/// roadmap tracks as
-/// <c>Broiler.Documents.Pagination</c> is where a component-level version of
-/// this belongs; until it exists this is an application head's own layout, and
-/// its numbers are this tool's, not the component's.
-/// </para>
-/// <para>
-/// <b>Why that is still useful for finding gaps.</b> A comparison between two
-/// exports run through <em>this same</em> layout isolates the codecs: identical
-/// geometry on both sides means every pixel that differs came from the document
-/// model, which is to say from the reader or the writer under test.
-/// </para>
+/// Layout wraps and places document text, tables, notes and anchored objects
+/// against the supplied page setup. Its optional text measurer determines the
+/// advances used for wrapping and positioning. Footnotes can continue on
+/// subsequent pages, and endnotes follow the body.
+/// Call <see cref="Layout"/> serially on one instance. Each invocation uses
+/// mutable layout state. Use separate layout instances and image stores for
+/// overlapping operations.
 /// </remarks>
 public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 {
+    // Keep room for a full-width sheet and one synthetic trailing print column.
+    private const int MaxTableLayoutColumns = 16_385;
+    private const int MaxTableLayoutDepth = 64;
+
     private readonly LayoutSettings _settings = settings ?? throw new ArgumentNullException(nameof(settings));
     private readonly ImageStore _images = images ?? throw new ArgumentNullException(nameof(images));
     private readonly LineWrapper _lineWrapper = new(settings.TabStopPoints, settings.TextMeasurer);
+    private readonly CancellationToken _cancellationToken;
+
+    internal DocumentLayout(LayoutSettings settings, ImageStore images, CancellationToken cancellationToken)
+        : this(settings, images)
+    {
+        _cancellationToken = cancellationToken;
+    }
     private readonly List<string> _notes = [];
     private RunningContent _documentRunning = RunningContent.Empty;
 
@@ -216,6 +201,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     {
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(setup);
+        _cancellationToken.ThrowIfCancellationRequested();
 
         _sectionPageCounts = null;
         _pageCount = null;
@@ -228,6 +214,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             _sectionPageCounts = new Dictionary<DocumentSection, int>();
             foreach (LayoutPage page in result.Pages)
             {
+                _cancellationToken.ThrowIfCancellationRequested();
                 var represented = new HashSet<DocumentSection>();
                 foreach (LayoutLine line in page.InlineLines)
                 {
@@ -319,6 +306,14 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             return running;
         }
         _bodyTables = document.Tables;
+        var bodyTablesByStart = new Dictionary<int, DocumentTable>();
+        foreach (DocumentTable table in _bodyTables)
+        {
+            if (table.ParagraphCount > 0)
+                bodyTablesByStart.TryAdd(table.ParagraphIndex, table);
+        }
+        DocumentTable? TableAt(int index) => bodyTablesByStart.GetValueOrDefault(index);
+
         _lineNumberCount = 0;
         _lineNumberSection = null;
         _setup = setup;
@@ -327,9 +322,19 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         _verticalWriting = document.PageGeometry?.VerticalWriting == true;
         bool IsHidden(int index) => DocumentSection.Containing(document.Sections, index)?.Hidden == true;
         _documentShapes = document.Shapes.Where(shape => !IsHidden(shape.ParagraphIndex)).ToArray();
+        ILookup<int, DocumentShape> shapesByAnchor = _documentShapes.ToLookup(shape => shape.ParagraphIndex);
         _background = document.PageBackground;
         _styleDefaults = document.StyleDefaults;
-        _noteLabels = NoteNumberer.For(document.Paragraphs.Where((_, index) => !IsHidden(index)).ToArray(), document.NoteNumbering);
+        DocumentNote[] visibleNotes = [.. document.Paragraphs
+            .Where((_, index) => !IsHidden(index))
+            .SelectMany(paragraph => paragraph.Runs)
+            .Where(run => !run.Style.Hidden)
+            .Select(run => run.Style.Note)
+            .OfType<DocumentNote>()
+            .Distinct<DocumentNote>(ReferenceEqualityComparer.Instance)];
+        _noteLabels = new NoteNumberer(document.NoteNumbering);
+        foreach (DocumentNote note in visibleNotes)
+            _noteLabels.Label(note);
         _raisedNoteLabels = document.NoteNumbering.RaisedLabels;
         _drawsNoteSeparator = document.NoteNumbering.DrawsSeparatorLine;
         _noteBlocks.Clear();
@@ -594,8 +599,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 sectionNoteEnds[collection] = (section.ParagraphEnd, sectionNoteEnds.Count);
         var sectionNotes = sectionNoteEnds.Count == 0
             ? new Queue<(int End, DocumentNote[] Notes)>()
-            : new Queue<(int End, DocumentNote[] Notes)>(DocumentNote.CitedIn(document.Paragraphs.Where((_, index) => !IsHidden(index)))
-                .Distinct<DocumentNote>(ReferenceEqualityComparer.Instance)
+            : new Queue<(int End, DocumentNote[] Notes)>(visibleNotes
                 .Where(note => note.Section is not null && sectionNoteEnds.ContainsKey(note.Section))
                 .GroupBy(note => note.Section!)
                 .OrderBy(group => sectionNoteEnds[group.Key])
@@ -663,16 +667,16 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 }
                 if (end == 0)
                 {
-                    noteCarry.Add(new NotePart(note, 0, block.Lines.Count));
+                    noteCarry.Add(new NotePart(block, 0, block.Lines.Count));
                     continue;
                 }
 
                 double height = NotePartHeight(block, 0, end) + separator;
-                pageNotes.Add(new NotePart(note, 0, end));
+                pageNotes.Add(new NotePart(block, 0, end));
                 noteArea += height;
                 contentBottom -= height;
                 if (end < block.Lines.Count)
-                    noteCarry.Add(new NotePart(note, end, block.Lines.Count));
+                    noteCarry.Add(new NotePart(block, end, block.Lines.Count));
             }
         }
 
@@ -690,7 +694,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             noteCarry.Clear();
             foreach (NotePart part in carried)
             {
-                NoteBlock block = NoteBlockFor(part.Note, setup);
+                NoteBlock block = part.Block;
                 double separator = pageNotes.Count == 0 ? SeparatorBlock : 0;
                 int end = noteCarry.Count > 0 ? part.First
                     : NoteLinesThatFit(block, part.First, Math.Min(contentBottom - pageTop, FootnoteRoom()) - separator, pageNotes.Count == 0);
@@ -730,7 +734,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             double noteTop = top + SeparatorBlock;
             foreach (NotePart part in pageNotes)
             {
-                NoteBlock block = NoteBlockFor(part.Note, setup);
+                NoteBlock block = part.Block;
+                double shiftX = left - block.OriginX;
                 bool whole = part.First == 0 && part.End == block.Lines.Count;
                 double start = whole || part.First >= block.Lines.Count ? 0 : block.Lines[part.First].Offset;
                 double partHeight = NotePartHeight(block, part.First, part.End);
@@ -738,7 +743,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 {
                     (LayoutLine line, double offset) = block.Lines[i];
                     line.Top = noteTop + offset - start;
-                    line.Shift(left - setup.ContentLeftPoints);
+                    line.Shift(shiftX);
                     currentLines.Add(line);
                 }
 
@@ -748,7 +753,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                     if (!whole && (cellTop < start || cellTop >= start + partHeight))
                         continue;
                     currentCells.Add(new LayoutCell(
-                        new BRect(cell.Bounds.Left + left - setup.ContentLeftPoints, noteTop + cellTop - start,
+                        new BRect(cell.Bounds.Left + shiftX, noteTop + cellTop - start,
                             cell.Bounds.Width, cell.Bounds.Height),
                         cell.Shading, cell.Borders));
                 }
@@ -763,6 +768,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
         void BreakPage(bool columnOverflow = false, bool parityBlank = false)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             if (truncated)
                 return;
 
@@ -997,6 +1003,11 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                         row.Clipped(contentBottom - rowTop).PlaceAt(rowTop, 0, floatLines, floatCells, _paragraphTops);
                         rowTop = contentBottom;
                         placed = true;
+                        if (i + 1 < rows.Count)
+                        {
+                            floatCarry.Enqueue(new FloatCarry(
+                                rows.GetRange(i + 1, rows.Count - i - 1), left, width, table, headerStart, actualRowIndex + 1));
+                        }
                         break;
                     }
 
@@ -1307,16 +1318,15 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         // True when shapes text does not wrap around hang from the paragraph,
         // and none that it does: those can follow the paragraph to a new page.
         bool CarriesFreeShapes(int index) =>
-            _documentShapes.Any(shape => shape.ParagraphIndex == index && !shape.IsPageAnchored && !shape.OffsetFromPage) &&
-            !_documentShapes.Any(shape => shape.ParagraphIndex == index && (shape.Wraps || shape.IsAsCharacter));
+            shapesByAnchor[index].Any(shape => !shape.IsPageAnchored && !shape.OffsetFromPage) &&
+            !shapesByAnchor[index].Any(shape => shape.Wraps || shape.IsAsCharacter);
 
         // True when the paragraph's own shapes include one text wraps around
         // and none sits in its line: moved to a new page, such a paragraph
         // leaves those shapes on the page they were drawn on.
         bool LeavesWrappingShapesBehind(int index) =>
-            _documentShapes.Any(shape => shape.ParagraphIndex == index && shape.Wraps &&
-                !shape.IsPageAnchored && !shape.OffsetFromPage) &&
-            !_documentShapes.Any(shape => shape.ParagraphIndex == index && shape.IsAsCharacter);
+            shapesByAnchor[index].Any(shape => shape.Wraps && !shape.IsPageAnchored && !shape.OffsetFromPage) &&
+            !shapesByAnchor[index].Any(shape => shape.IsAsCharacter);
 
         void ReanchorParagraph(int index)
         {
@@ -1389,10 +1399,11 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         int paragraphIndex = 0;
         while (paragraphIndex < document.ParagraphCount && !truncated)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             PlaceSectionNotes(paragraphIndex);
             if (truncated)
                 break;
-            DocumentTable? table = DocumentTable.StartingAt(document.Tables, paragraphIndex);
+            DocumentTable? table = TableAt(paragraphIndex);
             DocumentSection? section = DocumentSection.Containing(document.Sections, paragraphIndex);
             if (section?.Hidden == true && (table is null || table.ParagraphEnd <= section.ParagraphEnd))
             {
@@ -1483,7 +1494,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                     regionUnbalanced = true;
                 double followingOpening = 0;
                 if (table.KeepWithNext && !setup.Continuous && table.ParagraphEnd < document.ParagraphCount &&
-                    DocumentTable.StartingAt(document.Tables, table.ParagraphEnd) is null)
+                    TableAt(table.ParagraphEnd) is null)
                 {
                     RichTextParagraph following = document.Paragraphs[table.ParagraphEnd];
                     if (!following.Style.PageBreakBefore && !following.Style.ColumnBreakBefore &&
@@ -1669,19 +1680,24 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 continue;
             }
 
-            RichTextParagraph paragraph = JoinBodyHiddenMarks(document, paragraphIndex, out int joinedLast);
+            var anchoredShapes = shapesByAnchor[paragraphIndex];
+            RichTextParagraph paragraph = JoinBodyHiddenMarks(document, paragraphIndex, shapesByAnchor, out int joinedLast);
             ParagraphStyle style = paragraph.Style;
             string? marker = numbering.Advance(style);
 
-            // A page number in the body text is the page the paragraph starts
-            // on, as Writer computes it, not the result Word saved
-            // (tdf170003_bottomSpacing.docx's "- 2 -" is drawn as 2). The page
-            // a break before the paragraph opens is the next one.
-            if (paragraph.Runs.Any(run => run.Style.PageField is { Kind: PageFieldKind.PageNumber }) && !setup.Continuous)
+            // Body page fields use the page where the paragraph starts.
+            // Keep the original runs for recomposition if the whole paragraph
+            // moves before its first line has been placed.
+            RichTextParagraph fieldSource = paragraph;
+            bool hasPageField = !setup.Continuous &&
+                paragraph.Runs.Any(run => run.Style.PageField is { Kind: PageFieldKind.PageNumber });
+            RichTextParagraph ResolveBodyPageFields()
             {
-                bool opensPage = (style.PageBreakBefore || sectionBreaksPage) && (currentLines.Count > 0 || floatLines.Count > 0);
-                int number = pages.Count + (opensPage ? 2 : 1);
-                paragraph = WithPageFields([paragraph], _numbering.Number + number - _numbering.Page, number)[0];
+                if (!hasPageField)
+                    return fieldSource;
+
+                int page = pages.Count + 1;
+                return WithPageFields([fieldSource], _numbering.Number + page - _numbering.Page, page)[0];
             }
 
             // A break the document asked for, taken before the paragraph is
@@ -1747,8 +1763,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             // bounded by its page that text may run beside stays unless it
             // starts below the page (tdf123243.docx); one that keeps text above
             // and below it still moves.
-            if (!setup.Continuous && ColumnHasContent() && _documentShapes.Any(shape =>
-                (shape.Wraps || shape.IsAsCharacter) && !shape.IsPageAnchored && shape.ParagraphIndex == paragraphIndex &&
+            if (!setup.Continuous && ColumnHasContent() && anchoredShapes.Any(shape =>
+                (shape.Wraps || shape.IsAsCharacter) && !shape.IsPageAnchored &&
                 (shape.OffsetFromPage
                     ? y > shape.OffsetY + BoxHeight(shape) && y + BoxHeight(shape) > contentBottom
                     : shape.BoundedByPage && shape.Wrap != ShapeWrap.TopAndBottom
@@ -1760,7 +1776,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 // (tdf115719.docx, whose spacing the DOCX reader raised to the
                 // height of the objects anchored to it, as Word lays it out).
                 !setup.Continuous && ColumnHasContent() && y + Math.Max(0, style.SpacingBefore) >= contentBottom &&
-                _documentShapes.Any(shape => !shape.IsPageAnchored && shape.ParagraphIndex == paragraphIndex))
+                anchoredShapes.Any(shape => !shape.IsPageAnchored))
             {
                 BreakColumn();
                 if (truncated)
@@ -1771,7 +1787,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
             // A paragraph whose text and mark are all hidden takes no room, as
             // LibreOffice hides it; the break it asked for was taken above.
-            if (IsWhollyHidden(paragraph) && !_documentShapes.Any(shape => shape.ParagraphIndex == paragraphIndex))
+            if (IsWhollyHidden(paragraph) && !anchoredShapes.Any())
             {
                 paragraphIndex = joinedLast + 1;
                 continue;
@@ -1781,9 +1797,9 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             // so this paragraph's shapes join the exclusions before its own lines
             // are wrapped. One anchored further down cannot narrow a line above
             // it, which is what a single forward pass can honestly say.
-            foreach (DocumentShape shape in _documentShapes)
+            foreach (DocumentShape shape in anchoredShapes)
             {
-                if (shape.Wraps && !shape.IsPageAnchored && shape.ParagraphIndex == paragraphIndex)
+                if (shape.Wraps && !shape.IsPageAnchored)
                     AddWrap(shape, shape.TopOnPage(y));
             }
 
@@ -1804,6 +1820,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             // Composed against the current column and moved across as it is placed:
             // a paragraph that runs out of room part way through continues in the
             // next column, recomposing when the column or wrap exclusions change.
+            paragraph = ResolveBodyPageFields();
             ParagraphLines composed = ComposeParagraph(
                 paragraph, marker, setup, paragraphIndex,
                 columnWidthOverride: columns.Width, wrapTop: y + spacingBefore,
@@ -1819,7 +1836,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                     for (int next = paragraphIndex + 1; previous.KeepWithNext && next < document.ParagraphCount; next++)
                     {
                         RichTextParagraph following = document.Paragraphs[next];
-                        DocumentTable? followingTable = DocumentTable.StartingAt(document.Tables, next);
+                        DocumentTable? followingTable = TableAt(next);
                         if ((followingTable is null && (following.Style.PageBreakBefore || following.Style.ColumnBreakBefore)) ||
                             !ReferenceEquals(DocumentSection.Containing(document.Sections, next), section))
                             break;
@@ -1906,6 +1923,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                     BreakColumn();
                     spacingBefore = 0;
                     ReanchorParagraph(paragraphIndex);
+                    paragraph = ResolveBodyPageFields();
                     composed = ComposeParagraph(paragraph, marker, setup, paragraphIndex,
                         columnWidthOverride: columns.Width, wrapTop: y,
                         wrapColumnLeft: columns.Offset(column));
@@ -1927,7 +1945,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             ParagraphBorder? border = _styleDefaults.LaysOutBodyParagraphBorders ? style.Border : null;
             bool joinsAbove = border is not null && borderedAbove is { } above && SharesParagraphBorder(above, style);
             bool joinsBelow = border is not null && paragraphIndex + 1 < document.ParagraphCount &&
-                DocumentTable.StartingAt(document.Tables, paragraphIndex + 1) is null &&
+                TableAt(paragraphIndex + 1) is null &&
                 SharesParagraphBorder(style, document.Paragraphs[paragraphIndex + 1].Style);
             double borderTop = border is { } opened && (!joinsAbove || !ColumnHasContent())
                 ? BorderRoom(opened.Edges.Top, opened.Spacing.Top) : 0;
@@ -2036,6 +2054,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                             // pages, then the empty line on a fourth).
                             if (pages.Count == pagesBeforeBreak || !LeavesWrappingShapesBehind(paragraphIndex))
                                 ReanchorParagraph(paragraphIndex);
+                            paragraph = ResolveBodyPageFields();
+                            remaining = paragraph;
                             composed = ComposeParagraph(paragraph, marker, setup, paragraphIndex,
                                 columnWidthOverride: columns.Width, wrapTop: y,
                                 wrapColumnLeft: columns.Offset(column));
@@ -2059,7 +2079,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 y = OnRegister(line, style, y, columns.Count > 1 ? regionTop : pageTop);
 
                 double asCharHeight = lineIndex == 0
-                    ? _documentShapes.Where(s => s.ParagraphIndex == paragraphIndex && s.IsAsCharacter).Select(s => TurnedBox(s).Height).DefaultIfEmpty(0).Max()
+                    ? anchoredShapes.Where(s => s.IsAsCharacter).Select(s => TurnedBox(s).Height).DefaultIfEmpty(0).Max()
                     : 0;
                 if (asCharHeight > 0)
                     line.Height = Math.Max(line.Height, asCharHeight);
@@ -2072,11 +2092,11 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 // empty line on (tdf138039.odt). An as-character frame already
                 // occupies that line, so its empty anchor stays with the frame.
                 bool heldByOwnShapes = first && paragraph.Length == 0 &&
-                    ((currentLines.Count == columnStart && _documentShapes.Any(shape => shape.ParagraphIndex == paragraphIndex && shape.IsAsCharacter)) ||
+                    ((currentLines.Count == columnStart && anchoredShapes.Any(shape => shape.IsAsCharacter)) ||
                      (line.LeadingSkip > 0 &&
                       currentLines.Count == columnStart &&
-                      _documentShapes.Any(shape => shape.ParagraphIndex == paragraphIndex && shape.Wrap == ShapeWrap.Square) &&
-                      !_documentShapes.Any(shape => shape.ParagraphIndex == paragraphIndex && shape.Wrap == ShapeWrap.TopAndBottom)));
+                      anchoredShapes.Any(shape => shape.Wrap == ShapeWrap.Square) &&
+                      !anchoredShapes.Any(shape => shape.Wrap == ShapeWrap.TopAndBottom)));
 
                 // A line that cites a footnote needs room for the note at the
                 // foot of the page as well as for itself.
@@ -2112,6 +2132,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                         y += borderTopAtColumnTop;
                         if (carriesShapes)
                             ReanchorParagraph(paragraphIndex);
+                        paragraph = ResolveBodyPageFields();
+                        remaining = paragraph;
                         composed = ComposeParagraph(paragraph, marker, setup, paragraphIndex,
                             columnWidthOverride: columns.Width, wrapTop: y,
                             wrapColumnLeft: columns.Offset(column));
@@ -2167,8 +2189,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
         // Endnotes follow the body, under a line of their own, in the order
         // they are cited; in a continuous render the footnotes go with them.
-        List<DocumentNote> trailing = [.. DocumentNote.CitedIn(document.Paragraphs)
-            .Distinct<DocumentNote>(ReferenceEqualityComparer.Instance)
+        List<DocumentNote> trailing = [.. visibleNotes
             .Where(note => !IsCollected(note) && (note.Kind == NoteKind.Endnote || setup.Continuous))];
         if (trailing.Count > 0 && !truncated)
         {
@@ -2305,22 +2326,34 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         DocumentPageBox finalSetup = setup;
         if (setup.Continuous)
         {
-            double used = pages[0].Lines.Count > 0
-                ? pages[0].Lines[^1].Top + pages[0].Lines[^1].Height
-                : setup.ContentTopPoints;
+            LayoutPage page = pages[0];
+            double used = setup.ContentTopPoints;
+            foreach (LayoutLine line in page.Lines)
+                used = Math.Max(used, line.Top + (line.ClipHeight ?? line.Height));
+            foreach (LayoutCell cell in page.Cells)
+                used = Math.Max(used, cell.Bounds.Bottom);
+            foreach (LayoutShape shape in page.Shapes)
+                used = Math.Max(used, shape.Bounds.Bottom);
             finalSetup = setup.WithHeight(used + setup.MarginBottomPoints);
             pages =
             [
                 new(
-                    1,
+                    page.Number,
                     finalSetup.WidthPoints,
                     finalSetup.HeightPoints,
-                    [.. pages[0].Lines],
-                    [.. pages[0].Shapes],
-                    [.. pages[0].Cells],
-                    _background)
+                    [.. page.Lines],
+                    [.. page.Shapes],
+                    [.. page.Cells],
+                    page.Background,
+                    page.Background?.ContentOnly == true
+                        ? new BRect(finalSetup.ContentLeftPoints, finalSetup.ContentTopPoints,
+                            finalSetup.ContentWidthPoints, finalSetup.ContentHeightPoints)
+                        : null,
+                    page.FloatingTables,
+                    page.InlineLines,
+                    page.InlineCells)
                 {
-                    VerticalWriting = pages[0].VerticalWriting,
+                    VerticalWriting = page.VerticalWriting,
                 },
             ];
         }
@@ -2864,8 +2897,11 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// (<paramref name="inFloatingTable"/>); see <see cref="ComposeBlocks"/>.
     /// </remarks>
     private List<RowBox> ComposeTable(DocumentTable table, RichTextDocument document, DocumentPageBox setup, double left, double width,
-        bool inFloatingTable = false, IReadOnlyList<DocumentShape>? asCharShapes = null)
+        bool inFloatingTable = false, IReadOnlyList<DocumentShape>? asCharShapes = null, int tableDepth = 0)
     {
+        if (tableDepth >= MaxTableLayoutDepth)
+            throw new InvalidOperationException("The document contains more nested table levels than pagination supports.");
+
         bool keepsDefaultLines = inFloatingTable || table.IsFloating;
         double[] edges = table.AutoFit
             ? AutoColumnEdges(table, document, left, width) : ColumnEdges(table, left, width);
@@ -2875,6 +2911,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
         foreach (TableRow row in table.Rows)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             // Writer's collapsing borders (SwRowFrame::Format): the row's text
             // starts below the widest top line and distance of its cells, or the
             // row above's widest bottom line and this row's widest distance,
@@ -2916,7 +2953,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
                 (List<LayoutLine> lines, List<LayoutCell> nested, List<CutPiece> pieces, double height) =
                     ComposeBlocks(document, cell.Tables, cell.ParagraphIndex, cell.ParagraphEnd, setup, cellLeft + padding.Left, textWidth,
-                        keepsDefaultLines, inTableCell: !keepsDefaultLines, gridOffset: padding.Top, asCharShapes: asCharShapes);
+                        keepsDefaultLines, inTableCell: !keepsDefaultLines, gridOffset: padding.Top, asCharShapes: asCharShapes,
+                        tableDepth: tableDepth + 1);
 
                 // Text that runs past the cell is cut at its edge, as Writer
                 // cuts a text portion; the innermost cell's edge wins for a
@@ -3232,7 +3270,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// </summary>
     private double[] AutoColumnEdges(DocumentTable table, RichTextDocument document, double left, double available)
     {
-        int columns = ColumnCount(table);
+        int columns = Math.Max(1, TableColumnCount(table));
         (double[] minimum, double[] preferred) = MeasureColumnExtents(table, document, 0);
 
         double minTotal = minimum.Sum();
@@ -3305,7 +3343,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// </summary>
     private (double[] Minimum, double[] Preferred) MeasureColumnExtents(DocumentTable table, RichTextDocument document, int depth)
     {
-        int columns = ColumnCount(table);
+        int columns = Math.Max(1, TableColumnCount(table));
         var minimum = Enumerable.Repeat(1.0, columns).ToArray();
         var preferred = Enumerable.Repeat(1.0, columns).ToArray();
 
@@ -3437,7 +3475,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             left += table.OffsetIn(width);
             width = table.WidthIn(width);
         }
-        int columns = ColumnCount(table);
+        int columns = Math.Max(1, TableColumnCount(table));
         var edges = new double[columns + 1];
         double total = table.TotalWidth;
         int unspecified = Enumerable.Range(0, columns).Count(i => i >= table.ColumnWidths.Count || !(table.ColumnWidths[i] > 0));
@@ -3460,16 +3498,19 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     }
 
     /// <summary>How many columns the grid has: what it states, or what its widest row uses.</summary>
-    private static int ColumnCount(DocumentTable table)
+    internal static int TableColumnCount(DocumentTable table)
     {
-        int columns = table.ColumnWidths.Count;
+        long columns = table.ColumnWidths.Count;
         foreach (TableRow row in table.Rows)
         {
             foreach (TableCell cell in row.Cells)
-                columns = Math.Max(columns, cell.ColumnIndex + cell.ColumnSpan);
+                columns = Math.Max(columns, (long)cell.ColumnIndex + cell.ColumnSpan);
         }
 
-        return Math.Max(1, columns);
+        if (columns > MaxTableLayoutColumns)
+            throw new InvalidOperationException("The document contains a wider table than pagination supports.");
+
+        return (int)columns;
     }
 
     private static (double Left, double Width) ColumnSpanBox(double[] edges, TableCell cell)
@@ -3513,7 +3554,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     private (List<LayoutLine> Lines, List<LayoutCell> Cells, List<CutPiece> Pieces, double Height) ComposeBlocks(
         RichTextDocument document, IReadOnlyList<DocumentTable> tables, int from, int to, DocumentPageBox setup,
         double left, double width, bool keepsDefaultLines = false, bool drawParagraphBorders = false,
-        bool inTableCell = false, double gridOffset = 0, IReadOnlyList<DocumentShape>? asCharShapes = null)
+        bool inTableCell = false, double gridOffset = 0, IReadOnlyList<DocumentShape>? asCharShapes = null,
+        int tableDepth = 0)
     {
         var lines = new List<LayoutLine>();
         var cells = new List<LayoutCell>();
@@ -3548,7 +3590,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                     if (position.VerticalAnchor == TableAnchor.Text && position.VerticalAlignment == TableAlignment.None)
                         y += Math.Max(0, position.Y);
                 }
-                List<RowBox> nestedRows = ComposeTable(nested, document, setup, nestedLeft, nestedWidth, keepsDefaultLines, asCharShapes);
+                List<RowBox> nestedRows = ComposeTable(nested, document, setup, nestedLeft, nestedWidth,
+                    keepsDefaultLines, asCharShapes, tableDepth);
                 double nestedHeight = nestedRows.Sum(row => row.Height);
                 if (nested.KeepTogether && nestedHeight <= capacity)
                 {
@@ -4833,7 +4876,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// "C ", "D", a hidden empty paragraph and "E" on one line
     /// (testTdf152872).
     /// </remarks>
-    private RichTextParagraph JoinBodyHiddenMarks(RichTextDocument document, int index, out int last)
+    private RichTextParagraph JoinBodyHiddenMarks(RichTextDocument document, int index,
+        ILookup<int, DocumentShape> shapesByAnchor, out int last)
     {
         RichTextParagraph joined = document.Paragraphs[index];
         last = index;
@@ -4848,7 +4892,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 !ReferenceEquals(DocumentSection.Containing(document.Sections, next), section) ||
                 section?.ParagraphIndex == next ||
                 candidate.Style.PageBreakBefore || candidate.Style.ColumnBreakBefore ||
-                _documentShapes.Any(shape => shape.ParagraphIndex == next))
+                shapesByAnchor.Contains(next))
                 break;
             joined = joined.Append(candidate).WithMarkStyle(candidate.MarkStyle);
             last = next;
@@ -5096,7 +5140,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
     /// <summary>
     /// A footnote's lines, each with its top below the note's own, and how tall
-    /// the note is. Composed once: a note is set on one page.
+    /// the note is. A carried part retains the composition of its first page.
     /// </summary>
     /// <remarks>
     /// The label opens the first paragraph as a list marker does, in the
@@ -5109,7 +5153,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
     private NoteBlock NoteBlockForCore(DocumentNote note, DocumentPageBox setup)
     {
-        if (_noteBlocks.TryGetValue(note, out NoteBlock? block))
+        if (_noteBlocks.TryGetValue(note, out NoteBlock? block) &&
+            block.OriginX == setup.ContentLeftPoints && block.Width == setup.ContentWidthPoints)
             return block;
 
         var lines = new List<(LayoutLine, double)>();
@@ -5153,8 +5198,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 y += Math.Max(0, paragraph.Style.SpacingAfter);
         }
 
-        block = new NoteBlock(lines, y, cells);
-        _noteBlocks.Add(note, block);
+        block = new NoteBlock(lines, y, cells, setup.ContentLeftPoints, setup.ContentWidthPoints);
+        _noteBlocks[note] = block;
         return block;
     }
 
@@ -5194,10 +5239,10 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
     /// <summary>A note's composed lines, each with its offset from the note's top, and the note's height.</summary>
     private sealed record NoteBlock(List<(LayoutLine Line, double Offset)> Lines, double Height,
-        List<(LayoutCell Cell, double Offset)> Cells);
+        List<(LayoutCell Cell, double Offset)> Cells, double OriginX, double Width);
 
     /// <summary>The lines <see cref="First"/> up to <see cref="End"/> of a footnote's block, set on one page.</summary>
-    private readonly record struct NotePart(DocumentNote Note, int First, int End);
+    private readonly record struct NotePart(NoteBlock Block, int First, int End);
 
     /// <summary>How tall lines <paramref name="first"/> up to <paramref name="end"/> of a note's block stand.</summary>
     private static double NotePartHeight(NoteBlock block, int first, int end)
@@ -5284,6 +5329,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
         TextBand IndentedBand(TextBand band, int index)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             double offset = (index == 0 && !continuation ? firstIndent : 0) + (index < dropLines ? dropIndent : 0);
             return new TextBand(band.Left + offset, Math.Max(1, band.Width - offset));
         }
@@ -5544,16 +5590,16 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         double x = dropCap.InMargin
             ? firstTextLeft - pieces.Sum(piece => piece.Width) - dropCap.DistanceIn
             : firstTextLeft - indent;
-        var target = (List<LayoutPiece>)lines[0].Pieces;
+        LayoutLine target = lines[0];
         int at = 0;
-        while (at < target.Count && target[at].SourceOffset < 0)
+        while (at < target.Pieces.Count && target.Pieces[at].SourceOffset < 0)
             at++;
         foreach (LayoutPiece piece in pieces)
         {
             piece.X = x;
             piece.Rise -= drop;
             x += piece.Width;
-            target.Insert(at++, piece);
+            target.InsertPiece(at++, piece);
         }
     }
 
@@ -5808,6 +5854,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
         foreach (StyleRun run in paragraph.Runs)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             // Only the text from start to end: a drop cap's characters are
             // tokens of their own, and the rest of the paragraph is wrapped
             // without them.
@@ -5844,6 +5891,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             int at = runStart;
             foreach ((string fragment, bool whitespace, bool image, bool tab, bool forcedBreak) in Fragments(text, run.Style))
             {
+                _cancellationToken.ThrowIfCancellationRequested();
                 int fragmentStart = at;
                 at += forcedBreak || image || tab ? 1 : fragment.Length;
                 if (forcedBreak)
@@ -5968,13 +6016,16 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         _styleDefaults.SpaceRunExtraWidth(text, _styleDefaults.FontFamilyOf(style), fontSize);
 
     /// <summary>Splits run text into whitespace runs, tabs, image placeholders, and words.</summary>
-    private static IEnumerable<Fragment> Fragments(string text, InlineStyle style)
+    private IEnumerable<Fragment> Fragments(string text, InlineStyle style)
     {
         var builder = new StringBuilder();
         bool? whitespace = null;
+        int scanned = 0;
 
         foreach (char character in text)
         {
+            if ((scanned++ & 1023) == 0)
+                _cancellationToken.ThrowIfCancellationRequested();
             // A forced line break is not whitespace and not a word: it is an
             // instruction about where the line ends. It has to be pulled out here,
             // before the whitespace test below, because char.IsWhiteSpace is true

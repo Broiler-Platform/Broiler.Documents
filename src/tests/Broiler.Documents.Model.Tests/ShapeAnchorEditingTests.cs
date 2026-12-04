@@ -3,6 +3,35 @@ namespace Broiler.Documents.Model.Tests;
 public sealed class ShapeAnchorEditingTests
 {
     [Fact]
+    public void Table_Edits_Keep_Shapes_On_Their_Original_Content()
+    {
+        var table = new DocumentTable(0, 4,
+            [
+                new TableRow([new TableCell(0, 1, 0), new TableCell(1, 1, 1)]),
+                new TableRow([new TableCell(2, 1, 0), new TableCell(3, 1, 1)]),
+            ],
+            [100, 100]);
+        var page = new DocumentShape(1, 0, 0, 10, 10, anchorPage: 2);
+        var source = RichTextDocument.FromPlainText("A\nB\nC\nD\nAfter")
+            .WithTables([table])
+            .WithShapes([new DocumentShape(1, 0, 0, 10, 10), new DocumentShape(2, 0, 0, 10, 10),
+                new DocumentShape(4, 0, 0, 10, 10), page]);
+
+        Check(source.MoveTableRow(table, 1, 0), [3, 0, 4]);
+        Check(source.MoveTableRow(table, 0, 1), [3, 0, 4]);
+        Check(source.InsertTableRow(table, 1), [1, 4, 6]);
+        Check(source.InsertTableColumn(table, 1), [2, 3, 6]);
+        Check(source.DeleteTableColumn(table, 0), [0, 1, 2]);
+        Check(source.SplitTableCell(table, 0, 0, horizontalSplit: 2), [2, 3, 5]);
+
+        void Check(RichTextDocument updated, int[] positions)
+        {
+            Assert.Equal(positions, updated.Shapes.Take(3).Select(shape => shape.ParagraphIndex));
+            Assert.Same(page, updated.Shapes[3]);
+        }
+    }
+
+    [Fact]
     public void Paragraph_Split_And_Merge_Move_Later_Anchors_Without_Changing_Placement()
     {
         var shape = new DocumentShape(1, 20, 30, 80, 60, wrap: ShapeWrap.Square) { OffsetXFromColumn = true };

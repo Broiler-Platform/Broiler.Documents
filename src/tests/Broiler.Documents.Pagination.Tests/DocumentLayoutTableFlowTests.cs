@@ -3,6 +3,21 @@ namespace Broiler.Documents.Pagination.Tests;
 public sealed class DocumentLayoutTableFlowTests
 {
     [Fact]
+    public void The_First_Nonempty_Table_At_An_Anchor_Keeps_Precedence()
+    {
+        var row = new TableRow([new TableCell(0, 1, 0)]);
+        var document = RichTextDocument.FromParagraphs([Para(1)]).WithTables([
+            new DocumentTable(0, 0, [row], [30]),
+            new DocumentTable(0, 1, [row], [80]),
+            new DocumentTable(0, 1, [row], [125]),
+        ]);
+
+        LayoutPage page = Assert.Single(Layout(document).Pages);
+
+        Assert.Equal(80, Assert.Single(page.Cells).Bounds.Width, precision: 3);
+    }
+
+    [Fact]
     public void First_cell_paragraph_spacing_is_inside_the_row_and_adds_to_its_height()
     {
         RichTextParagraph cell = Para(1).WithParagraphStyle(Para(1).Style with { SpacingBefore = 7, SpacingAfter = 5 });

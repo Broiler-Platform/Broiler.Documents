@@ -23,6 +23,7 @@ namespace Broiler.Documents.Pagination;
 public sealed class ImageStore : IDisposable
 {
     private readonly Dictionary<InlineImage, Entry> _entries = new(ByReference.Instance);
+    private readonly ConditionalWeakTable<BImageRenderer, Dictionary<InlineImage, BImageHandle>> _handles = new();
 
     private readonly List<string> _notes = [];
     private bool _disposed;
@@ -46,11 +47,15 @@ public sealed class ImageStore : IDisposable
     {
         ArgumentNullException.ThrowIfNull(image);
 
-        // The model resolves this without touching the payload whenever the
-        // picture states a size or its resource knows its own pixels, which is
-        // every case but one: an encoded payload nothing could inspect.
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         if (image.TryGetDisplaySize(out double width, out double height))
             return (width, height);
+
+        // Decoding cannot recover a representable extent if the model already
+        // tried the known intrinsic size.
+        if (image.Resource.HasIntrinsicSize)
+            return (72, 72);
 
         Entry entry = GetOrDecode(image);
         if (entry.Bitmap is null)
@@ -70,12 +75,15 @@ public sealed class ImageStore : IDisposable
         // pixels (InlineImage.TryGetDisplaySize). HTML's <img width="672"> is
         // drawn 672 px wide and as tall as that makes it, as browsers and
         // LibreOffice draw it (tdf142781.html), not at its pixel size.
-        return (image.Width, image.Height) switch
+        (width, height) = (image.Width, image.Height) switch
         {
-            (double statedWidth, null) when intrinsicWidth > 0 => (statedWidth, statedWidth * intrinsicHeight / intrinsicWidth),
-            (null, double statedHeight) when intrinsicHeight > 0 => (statedHeight * intrinsicWidth / intrinsicHeight, statedHeight),
+            (double statedWidth, null) => (statedWidth, statedWidth * (intrinsicHeight / intrinsicWidth)),
+            (null, double statedHeight) => (statedHeight * (intrinsicWidth / intrinsicHeight), statedHeight),
             _ => (intrinsicWidth, intrinsicHeight),
         };
+        return width > 0 && double.IsFinite(width) && height > 0 && double.IsFinite(height)
+            ? (width, height)
+            : (72, 72);
     }
 
     /// <summary>The decoded bitmap, or null when the image could not be decoded.</summary>
@@ -86,8 +94,9 @@ public sealed class ImageStore : IDisposable
     }
 
     /// <summary>
-    /// The renderer handle for an image, created on first use. Null when the
-    /// image could not be decoded, in which case the caller draws a placeholder.
+    /// The supplied renderer's handle for an image, created on first use with
+    /// that renderer. The renderer owns the upload. A null result means the
+    /// image could not be decoded and the caller can draw a placeholder.
     /// </summary>
     public BImageHandle? Handle(BImageRenderer renderer, InlineImage image)
     {
@@ -98,9 +107,15 @@ public sealed class ImageStore : IDisposable
         if (entry.Bitmap is null)
             return null;
 
-        entry.Handle ??= renderer.CreateImage(entry.Bitmap.ToPixelBuffer());
+        Dictionary<InlineImage, BImageHandle> handles =
+            _handles.GetValue(renderer, static _ => new Dictionary<InlineImage, BImageHandle>(ByReference.Instance));
+        if (!handles.TryGetValue(image, out BImageHandle handle))
+        {
+            handle = renderer.CreateImage(entry.Bitmap.ToPixelBuffer());
+            handles.Add(image, handle);
+        }
 
-        return entry.Handle;
+        return handle;
     }
 
     public void Dispose()
@@ -113,10 +128,12 @@ public sealed class ImageStore : IDisposable
             entry.Bitmap?.Dispose();
 
         _entries.Clear();
+        _handles.Clear();
     }
 
     private Entry GetOrDecode(InlineImage image)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (_entries.TryGetValue(image, out Entry? existing))
             return existing;
 
@@ -193,8 +210,6 @@ public sealed class ImageStore : IDisposable
     private sealed class Entry
     {
         public BBitmap? Bitmap { get; set; }
-
-        public BImageHandle? Handle { get; set; }
     }
 
     /// <summary>Identity, not value: two images with the same bytes stay two images.</summary>

@@ -30,7 +30,7 @@ public sealed class DocumentFontResource
     /// <summary>
     /// Initializes a new instance of <see cref="DocumentFontResource"/>.
     /// </summary>
-    /// <param name="program">The font program's bytes.</param>
+    /// <param name="program">The font program's bytes, copied into the resource.</param>
     /// <param name="family">The font family name.</param>
     /// <param name="declaredRights">The font's declared embedding rights from its OS/2 table.</param>
     public DocumentFontResource(ReadOnlyMemory<byte> program, string family, BFontEmbeddingRights declaredRights)
@@ -38,7 +38,7 @@ public sealed class DocumentFontResource
         if (string.IsNullOrWhiteSpace(family))
             throw new ArgumentException("A font resource names its family.", nameof(family));
 
-        Program = program;
+        Program = program.ToArray();
         Family = family;
         DeclaredRights = declaredRights;
     }

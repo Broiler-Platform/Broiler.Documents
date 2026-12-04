@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Linq;
 using Broiler.Graphics.Color;
 
 namespace Broiler.Documents.Model;
@@ -244,7 +246,11 @@ public sealed class DocumentShape(
     /// <c>wrapTight</c> and <c>wrapThrough</c>: vertices as fractions of the
     /// box's width and height, 0 to 1. Null wraps against the box.
     /// </summary>
-    public IReadOnlyList<(double X, double Y)>? WrapPolygon { get; init; }
+    public IReadOnlyList<(double X, double Y)>? WrapPolygon
+    {
+        get;
+        init => field = value is null or ImmutableArray<(double, double)> ? value : ImmutableArray.CreateRange(value);
+    }
 
     /// <summary>
     /// The closed polygons the shape is drawn as, in place of
@@ -252,7 +258,13 @@ public sealed class DocumentShape(
     /// corners as fractions of the box's width and height. Null draws
     /// <see cref="Geometry"/>.
     /// </summary>
-    public IReadOnlyList<IReadOnlyList<(double X, double Y)>>? OutlinePaths { get; init; }
+    public IReadOnlyList<IReadOnlyList<(double X, double Y)>>? OutlinePaths
+    {
+        get;
+        init => field = value is null or ImmutableArray<IReadOnlyList<(double, double)>> ? value :
+            ImmutableArray.CreateRange(value.Select(static path =>
+                path is ImmutableArray<(double, double)> ? path : ImmutableArray.CreateRange(path)));
+    }
 
     /// <summary>
     /// The least room, in points, a line needs beside a shape that wraps on its

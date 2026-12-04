@@ -65,6 +65,28 @@ public sealed class DocumentPageDrawingGeometryTests
     }
 
     [Fact]
+    public void An_Ellipse_Emits_Only_The_Radial_Gradient_Row_Inside_Each_Clip()
+    {
+        var fill = new ShapeFill(BColor.Black, BColor.White, 0) { Geometry = GradientGeometry.Radial };
+        var commands = Paint(ShapeGeometry.Ellipse, fill: fill);
+
+        Assert.Equal(128, commands.OfType<BRenderCommand.PushClip>().Count());
+        Assert.Equal(128 * 128, commands.OfType<BRenderCommand.FillRect>().Count());
+        for (int i = 0; i < 128; i++)
+        {
+            int start = i * (128 + 2);
+            var clip = Assert.IsType<BRenderCommand.PushClip>(commands[start]);
+            for (int j = 1; j <= 128; j++)
+            {
+                var cell = Assert.IsType<BRenderCommand.FillRect>(commands[start + j]);
+                Assert.Equal(clip.Rect.Top, cell.Rect.Top);
+                Assert.Equal(clip.Rect.Height, cell.Rect.Height);
+            }
+            Assert.IsType<BRenderCommand.PopClip>(commands[start + 129]);
+        }
+    }
+
+    [Fact]
     public void Elliptical_Gradients_Are_Clipped_And_Bounded()
     {
         var commands = Paint(ShapeGeometry.Ellipse, fill: new ShapeFill(BColor.Black, BColor.White, 0));

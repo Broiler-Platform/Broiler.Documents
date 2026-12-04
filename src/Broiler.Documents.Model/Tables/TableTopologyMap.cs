@@ -159,7 +159,12 @@ public sealed class TableTopologyMap<TCell> where TCell : class
     public List<TopologyEdgeSegment<TCell>> EnumerateHorizontalEdges()
     {
         var result = new List<TopologyEdgeSegment<TCell>>((_rowCount + 1) * _columnCount);
+        AppendHorizontalEdges(result);
+        return result;
+    }
 
+    private void AppendHorizontalEdges(List<TopologyEdgeSegment<TCell>> result)
+    {
         for (int r = 0; r <= _rowCount; r++)
         {
             for (int c = 0; c < _columnCount; c++)
@@ -176,8 +181,6 @@ public sealed class TableTopologyMap<TCell> where TCell : class
                     isOuterBoundary: r == 0 || r == _rowCount));
             }
         }
-
-        return result;
     }
 
     /// <summary>
@@ -186,7 +189,12 @@ public sealed class TableTopologyMap<TCell> where TCell : class
     public List<TopologyEdgeSegment<TCell>> EnumerateVerticalEdges()
     {
         var result = new List<TopologyEdgeSegment<TCell>>(_rowCount * (_columnCount + 1));
+        AppendVerticalEdges(result);
+        return result;
+    }
 
+    private void AppendVerticalEdges(List<TopologyEdgeSegment<TCell>> result)
+    {
         for (int c = 0; c <= _columnCount; c++)
         {
             for (int r = 0; r < _rowCount; r++)
@@ -203,8 +211,6 @@ public sealed class TableTopologyMap<TCell> where TCell : class
                     isOuterBoundary: c == 0 || c == _columnCount));
             }
         }
-
-        return result;
     }
 
     /// <summary>
@@ -212,11 +218,10 @@ public sealed class TableTopologyMap<TCell> where TCell : class
     /// </summary>
     public List<TopologyEdgeSegment<TCell>> EnumerateAllEdges()
     {
-        var h = EnumerateHorizontalEdges();
-        var v = EnumerateVerticalEdges();
-        var all = new List<TopologyEdgeSegment<TCell>>(h.Count + v.Count);
-        all.AddRange(h);
-        all.AddRange(v);
+        int count = (_rowCount + 1) * _columnCount + _rowCount * (_columnCount + 1);
+        var all = new List<TopologyEdgeSegment<TCell>>(count);
+        AppendHorizontalEdges(all);
+        AppendVerticalEdges(all);
         return all;
     }
 
@@ -255,69 +260,70 @@ public sealed class TableTopologyMap<TCell> where TCell : class
         var cellRanges = new Dictionary<TCell, (int StartRow, int StartColumn, int RowSpan, int ColumnSpan)>(ReferenceEqualityComparer.Instance);
         var distinctCells = new List<TCell>();
 
-        // Track occupied slots to resolve overlaps
-        HashSet<long> occupied = [];
-
-        foreach (var placement in cellPlacements)
+        int remainingProbes = TableTopologyLimits.MaxSlots * 2;
+        foreach (var placement in cellPlacements.Take(TableTopologyLimits.MaxSlots))
         {
-            if (placement.Cell is null)
+            if (remainingProbes == 0 || sparseSlots.Count == TableTopologyLimits.MaxSlots)
+                break;
+            if (placement.Cell is not TCell cell || cellRanges.ContainsKey(cell))
                 continue;
 
-            TCell cell = placement.Cell;
             int r = Math.Clamp(placement.Row, 0, TableTopologyLimits.MaxRows - 1);
             int c = Math.Clamp(placement.Column, 0, TableTopologyLimits.MaxColumns - 1);
             var (rs, cs) = TableTopologyLimits.ClampSpans(placement.RowSpan, placement.ColumnSpan);
 
-            // Overlap resolution: if starting slot is already occupied, advance column to first free slot in this row
-            while (occupied.Contains(Key(r, c)) && c < TableTopologyLimits.MaxColumns - 1)
+            // Preserve all rows and columns already admitted when the grid grows.
+            int maxColumns = Math.Min(TableTopologyLimits.MaxColumns, TableTopologyLimits.MaxSlots / Math.Max(rows, r + 1));
+            if (cols > maxColumns)
+                continue;
+
+            while (c < maxColumns && remainingProbes > 0)
             {
-                c++;
-            }
+                int finalCs = Math.Min(cs, maxColumns - c);
+                int candidateCols = Math.Max(cols, c + finalCs);
+                int maxRows = Math.Min(TableTopologyLimits.MaxRows, TableTopologyLimits.MaxSlots / candidateCols);
+                int finalRs = Math.Min(rs, maxRows - r);
 
-            // Bound effective coverage
-            int effectiveRowEnd = Math.Min(r + rs, TableTopologyLimits.MaxRows);
-            int effectiveColEnd = Math.Min(c + cs, TableTopologyLimits.MaxColumns);
-            int finalRs = Math.Max(1, effectiveRowEnd - r);
-            int finalCs = Math.Max(1, effectiveColEnd - c);
-
-            var (boundedRs, boundedCs) = TableTopologyLimits.ClampSpans(finalRs, finalCs);
-            finalRs = boundedRs;
-            finalCs = boundedCs;
-
-            rows = Math.Max(rows, r + finalRs);
-            cols = Math.Max(cols, c + finalCs);
-            var (clampedRows, clampedCols) = TableTopologyLimits.ClampDimensions(rows, cols);
-            rows = clampedRows;
-            cols = clampedCols;
-
-            distinctCells.Add(cell);
-            cellRanges[cell] = (r, c, finalRs, finalCs);
-
-            for (int ro = 0; ro < finalRs; ro++)
-            {
-                if (sparseSlots.Count >= TableTopologyLimits.MaxSlots)
-                    break;
-
-                for (int co = 0; co < finalCs; co++)
+                // Look for a complete rectangular placement. A conflicting
+                // position rules out every start column up to that position.
+                int conflictColumn = FindConflict(r, c, finalRs, finalCs);
+                if (conflictColumn >= 0)
                 {
-                    if (sparseSlots.Count >= TableTopologyLimits.MaxSlots)
-                        break;
+                    c = conflictColumn + 1;
+                    continue;
+                }
 
-                    long k = Key(r + ro, c + co);
-                    // First occupant retains slot; subsequent overlaps ignored
-                    if (occupied.Add(k))
+                rows = Math.Max(rows, r + finalRs);
+                cols = candidateCols;
+                distinctCells.Add(cell);
+                cellRanges.Add(cell, (r, c, finalRs, finalCs));
+                for (int ro = 0; ro < finalRs; ro++)
+                {
+                    for (int co = 0; co < finalCs; co++)
                     {
-                        sparseSlots[k] = new TopologySlot<TCell>(
-                            r + ro,
-                            c + co,
-                            rootCell: cell,
-                            rootRow: r,
-                            rootColumn: c,
-                            rowSpan: finalRs,
-                            columnSpan: finalCs);
+                        sparseSlots.Add(Key(r + ro, c + co), new TopologySlot<TCell>(
+                            r + ro, c + co, cell, r, c, finalRs, finalCs));
                     }
                 }
+                break;
             }
+        }
+
+        int FindConflict(int row, int column, int rowSpan, int columnSpan)
+        {
+            for (int r = row; r < row + rowSpan; r++)
+            {
+                for (int c = column; c < column + columnSpan; c++)
+                {
+                    if (remainingProbes == 0)
+                        return TableTopologyLimits.MaxColumns;
+                    remainingProbes--;
+                    if (sparseSlots.ContainsKey(Key(r, c)))
+                        return c;
+                }
+            }
+
+            return -1;
         }
 
         // Build flat cache if grid is within threshold

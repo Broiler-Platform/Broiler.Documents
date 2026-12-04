@@ -61,11 +61,15 @@ public static class FontMetadataReader
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        if (!stream.CanRead || stream.Length == 0 || stream.Length > MaxFileSize)
+        if (!stream.CanRead || !stream.CanSeek)
             return null;
 
         try
         {
+            long fileLength = stream.Length;
+            if (fileLength <= 0 || fileLength > MaxFileSize)
+                return null;
+
             using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
             stream.Position = 0;
 
@@ -86,7 +90,7 @@ public static class FontMetadataReader
 
                 stream.Position = 12 + (faceIndex * 4);
                 sfntOffset = ReadUInt32BigEndian(reader);
-                if (sfntOffset < 0 || sfntOffset > stream.Length - 12)
+                if (sfntOffset > fileLength - 12)
                     return null;
 
                 stream.Position = sfntOffset;
@@ -110,7 +114,7 @@ public static class FontMetadataReader
                 uint offset = ReadUInt32BigEndian(reader);
                 uint length = ReadUInt32BigEndian(reader);
 
-                if (offset + length <= (ulong)stream.Length)
+                if ((long)offset + length <= fileLength)
                 {
                     tables[tableTag] = (offset, length);
                 }
@@ -269,7 +273,7 @@ public static class FontMetadataReader
     /// </summary>
     public static FontMetadataInfo? ReadFromBytes(ReadOnlyMemory<byte> program, int faceIndex = 0)
     {
-        if (program.Length == 0)
+        if (program.IsEmpty || program.Length > MaxFileSize)
             return null;
 
         using var memoryStream = new MemoryStream(program.ToArray(), writable: false);
@@ -300,8 +304,9 @@ public static class FontMetadataReader
         ushort count = ReadUInt16BigEndian(reader);
         ushort stringOffset = ReadUInt16BigEndian(reader);
 
+        long tableEnd = tableOffset + tableLength;
         long storageOffset = tableOffset + stringOffset;
-        if (storageOffset >= stream.Length)
+        if (storageOffset >= tableEnd)
             return;
 
         string? legacyFamily = null;
@@ -318,7 +323,7 @@ public static class FontMetadataReader
         for (int i = 0; i < count; i++)
         {
             long recordPos = tableOffset + 6 + (i * 12);
-            if (recordPos + 12 > tableOffset + tableLength)
+            if (recordPos + 12 > tableEnd)
                 break;
 
             stream.Position = recordPos;
@@ -333,7 +338,7 @@ public static class FontMetadataReader
                 continue;
 
             long valueOffset = storageOffset + offset;
-            if (valueOffset + length > stream.Length)
+            if (valueOffset + length > tableEnd)
                 continue;
 
             stream.Position = valueOffset;

@@ -65,6 +65,30 @@ public sealed class DocumentLayoutFloatingContinuationTests
         Assert.DoesNotContain(pages.Skip(1).SelectMany(page => page.Cells), _ => true);
     }
 
+    [Fact]
+    public void Rows_After_A_Clipped_First_Row_Continue_On_The_Next_Page()
+    {
+        static RichTextParagraph Kept(string text) => RichTextParagraph.Create(text, InlineStyle.Default,
+            ParagraphStyle.Default with { LineHeightRule = LineHeightRule.Exact, LineHeight = 10, KeepWithNext = true, KeepTogether = true });
+        var table = new DocumentTable(3, 5,
+            [
+                new TableRow([new TableCell(3, 3, 0)]),
+                new TableRow([new TableCell(6, 1, 0)]),
+                new TableRow([new TableCell(7, 1, 0)]),
+            ],
+            [100], cellPadding: 0, position: new TablePosition(TableAnchor.Text, 0, TableAnchor.Text, 0));
+        var document = RichTextDocument.FromParagraphs(
+            [Text("before1"), Text("before2"), Text("before3"), Kept("c1"), Kept("c2"), Kept("c3"), Text("c4"), Text("c5")])
+            .WithTables([table]);
+
+        var pages = Layout(document, 70).Pages;
+
+        Assert.Equal(2, pages.Count);
+        Assert.Equal(60, Assert.Single(pages[0].Cells).Bounds.Bottom, 3);
+        Assert.Equal(["c4", "c5"], Assert.Single(pages[1].FloatingTables).Lines
+            .Select(line => string.Concat(line.Pieces.Select(piece => piece.Text))));
+    }
+
     [Theory]
     [InlineData(false, true, 50)]
     [InlineData(true, false, 50)]
@@ -92,6 +116,25 @@ public sealed class DocumentLayoutFloatingContinuationTests
         var text = pages.SelectMany(page => page.Lines).SelectMany(line => line.Pieces).Select(piece => piece.Text).ToArray();
         foreach (int index in Enumerable.Range(0, 10)) Assert.Single(text, value => value == "cell" + index);
         Assert.Equal(4, pages[1].Cells.Count);
+    }
+
+    [Fact]
+    public void Continuous_Layout_Keeps_Floating_Paint_Order_And_The_Full_Table_Height()
+    {
+        var table = new DocumentTable(1, 1, [new TableRow([new TableCell(1, 1, 0)], minHeight: 40)], [100],
+            cellPadding: 0, position: new TablePosition(TableAnchor.Text, 0, TableAnchor.Text, 0, ZOrder: 3, BehindText: true));
+        var document = RichTextDocument.FromParagraphs([Text("Body"), Text("Floating cell")]).WithTables([table]);
+        using var images = new ImageStore();
+        var setup = new DocumentPageBox(200, 100, 10, 10, 10, 10, continuous: true);
+
+        LayoutPage page = Assert.Single(new DocumentLayout(new LayoutSettings(), images).Layout(document, setup).Pages);
+
+        LayoutFloatingTable floating = Assert.Single(page.FloatingTables);
+        Assert.True(floating.BehindText);
+        Assert.Equal(3, floating.ZOrder);
+        Assert.Single(page.InlineLines);
+        Assert.Empty(page.InlineCells);
+        Assert.Equal(floating.Bounds.Bottom + setup.MarginBottomPoints, page.HeightPoints, 3);
     }
 
     [Fact]

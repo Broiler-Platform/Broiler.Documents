@@ -122,8 +122,8 @@ public sealed class RunningContent
         {
             for (int i = 0; i < _headers.Length; i++)
             {
-                if (_headers[i].Length > 0 || _footers[i].Length > 0 ||
-                    _headerShapes[i].Length > 0 || _footerShapes[i].Length > 0)
+                if (HasBand(_headers, _headerShapes, _headerTables, i) ||
+                    HasBand(_footers, _footerShapes, _footerTables, i))
                 {
                     return false;
                 }
@@ -134,8 +134,9 @@ public sealed class RunningContent
     }
 
     public bool HasAnyHeader =>
-        _headers[0].Length > 0 || _headers[1].Length > 0 || _headers[2].Length > 0 ||
-        _headerShapes[0].Length > 0 || _headerShapes[1].Length > 0 || _headerShapes[2].Length > 0;
+        HasBand(_headers, _headerShapes, _headerTables, 0) ||
+        HasBand(_headers, _headerShapes, _headerTables, 1) ||
+        HasBand(_headers, _headerShapes, _headerTables, 2);
 
     /// <summary>The header for <paramref name="selection"/>, empty when unset.</summary>
     public IReadOnlyList<RichTextParagraph> Header(PageSelection selection) => _headers[Index(selection)];
@@ -159,11 +160,11 @@ public sealed class RunningContent
     /// nothing else still draws the default on page two.
     /// </summary>
     public IReadOnlyList<RichTextParagraph> EffectiveHeader(PageSelection selection) =>
-        _headers[EffectiveIndex(_headers, _headerShapes, selection)];
+        _headers[EffectiveIndex(_headers, _headerShapes, _headerTables, selection)];
 
     /// <summary>The footer that applies to <paramref name="selection"/>, falling back to the default.</summary>
     public IReadOnlyList<RichTextParagraph> EffectiveFooter(PageSelection selection) =>
-        _footers[EffectiveIndex(_footers, _footerShapes, selection)];
+        _footers[EffectiveIndex(_footers, _footerShapes, _footerTables, selection)];
 
     /// <summary>The shapes of the header that applies to <paramref name="selection"/>.</summary>
     /// <remarks>
@@ -172,11 +173,11 @@ public sealed class RunningContent
     /// first page that states a header of its own borrow the default's stripe.
     /// </remarks>
     public IReadOnlyList<DocumentShape> EffectiveHeaderShapes(PageSelection selection) =>
-        _headerShapes[EffectiveIndex(_headers, _headerShapes, selection)];
+        _headerShapes[EffectiveIndex(_headers, _headerShapes, _headerTables, selection)];
 
     /// <summary>The shapes of the footer that applies to <paramref name="selection"/>.</summary>
     public IReadOnlyList<DocumentShape> EffectiveFooterShapes(PageSelection selection) =>
-        _footerShapes[EffectiveIndex(_footers, _footerShapes, selection)];
+        _footerShapes[EffectiveIndex(_footers, _footerShapes, _footerTables, selection)];
 
     /// <summary>
     /// The tables of the header that applies to <paramref name="selection"/>, in
@@ -187,11 +188,11 @@ public sealed class RunningContent
     /// indices only mean something against the paragraphs it was read with.
     /// </remarks>
     public IReadOnlyList<DocumentTable> EffectiveHeaderTables(PageSelection selection) =>
-        _headerTables[EffectiveIndex(_headers, _headerShapes, selection)];
+        _headerTables[EffectiveIndex(_headers, _headerShapes, _headerTables, selection)];
 
     /// <summary>The tables of the footer that applies to <paramref name="selection"/>.</summary>
     public IReadOnlyList<DocumentTable> EffectiveFooterTables(PageSelection selection) =>
-        _footerTables[EffectiveIndex(_footers, _footerShapes, selection)];
+        _footerTables[EffectiveIndex(_footers, _footerShapes, _footerTables, selection)];
 
     /// <summary>
     /// The same running content with <paramref name="selection"/>'s header
@@ -261,17 +262,17 @@ public sealed class RunningContent
     }
 
     /// <summary>
-    /// The selection whose header or footer actually applies: its own when it has
-    /// one, else the default. A part that holds only a stripe and no words is
-    /// still a part, so shapes count towards having one.
+    /// The selection whose header or footer actually applies: its own when it
+    /// contains any paragraphs, shapes or tables, else the default.
     /// </summary>
     private int EffectiveIndex(
         RichTextParagraph[][] paragraphs,
         DocumentShape[][] shapes,
+        DocumentTable[][] tables,
         PageSelection selection)
     {
         int own = Index(selection);
-        if (paragraphs[own].Length > 0 || shapes[own].Length > 0)
+        if (HasBand(paragraphs, shapes, tables, own))
             return own;
 
         // The one case where an empty slot is an answer rather than a gap. A
@@ -283,6 +284,10 @@ public sealed class RunningContent
 
         return Index(PageSelection.Default);
     }
+
+    private static bool HasBand(
+        RichTextParagraph[][] paragraphs, DocumentShape[][] shapes, DocumentTable[][] tables, int selection) =>
+        paragraphs[selection].Length > 0 || shapes[selection].Length > 0 || tables[selection].Length > 0;
 
     /// <summary>
     /// One selection's slot replaced, copying the rest.

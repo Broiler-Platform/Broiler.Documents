@@ -8,6 +8,87 @@ namespace Broiler.Documents.Model.Tests;
 
 public sealed class TableGridTests
 {
+    [Fact]
+    public async Task Concurrent_First_Reads_Share_One_Table_Grid()
+    {
+        var table = new DocumentTable(0, 0,
+            [new TableRow([new TableCell(0, 0, 0, rowSpan: 1, columnSpan: 64)]),
+                .. Enumerable.Repeat(new TableRow([]), 63)]);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<TableGrid>[] readers = Enumerable.Range(0, 8).Select(async _ =>
+        {
+            await gate.Task.WaitAsync(TestContext.Current.CancellationToken);
+            return table.ToGrid();
+        }).ToArray();
+
+        gate.SetResult();
+        TableGrid[] grids = await Task.WhenAll(readers);
+
+        Assert.All(grids, grid => Assert.Same(grids[0], grid));
+        var rows = Assert.IsAssignableFrom<IList<TableRow>>(table.Rows);
+        var cells = Assert.IsAssignableFrom<IList<TableCell>>(rows[0].Cells);
+        Assert.Throws<NotSupportedException>(() => rows.RemoveAt(0));
+        Assert.Throws<NotSupportedException>(() => cells.RemoveAt(0));
+        Assert.Equal(64, grids[0].ColumnCount);
+    }
+
+    [Fact]
+    public void A_Sparse_Window_Uses_Only_Occupied_Cells_And_Clips_A_Merged_Root()
+    {
+        TableGrid grid = TableGrid.FromCells(1000, 1000, [
+            (998, 998, Cell(998)),
+            (0, 0, Cell(0, rowSpan: 2, colSpan: 2)),
+            (3, 4, Cell(4)),
+        ]);
+
+        TableGrid window = grid.SubGrid(1, 1, 800, 800);
+
+        Assert.Equal(800, window.RowCount);
+        Assert.Equal(800, window.ColumnCount);
+        Assert.Equal(2, window.NonEmptySlots.Count);
+        Assert.Equal(1, Assert.IsType<TableCell>(window.GetCellAt(0, 0)).RowSpan);
+        Assert.Equal(1, Assert.IsType<TableCell>(window.GetCellAt(0, 0)).ColumnSpan);
+        Assert.NotNull(window.GetCellAt(2, 3));
+        Assert.Null(window.GetCellAt(799, 799));
+
+        DocumentTable table = window.ToTable();
+        Assert.Equal(800, table.Rows.Count);
+        Assert.Equal(0, Assert.Single(table.Rows[0].Cells).ColumnIndex);
+        Assert.Equal(3, Assert.Single(table.Rows[2].Cells).ColumnIndex);
+    }
+
+    [Fact]
+    public void A_Window_Can_End_Beyond_The_Largest_Grid_Coordinate()
+    {
+        const int edge = int.MaxValue - 1;
+        TableGrid grid = TableGrid.FromCells(int.MaxValue, 1, [(edge, 0, Cell(0))]);
+
+        TableGrid window = grid.SubGrid(edge, 0, 2, 1);
+
+        Assert.Equal(2, window.RowCount);
+        Assert.NotNull(window.GetCellAt(0, 0));
+        Assert.Null(window.GetCellAt(1, 0));
+    }
+
+    [Fact]
+    public void Merged_Grid_Coverage_Is_Refused_Before_Slot_Materialization()
+    {
+        var cell = new TableCell(0, 0, 0, columnSpan: 1024, rowSpan: 2000);
+
+        var error = Assert.Throws<InvalidOperationException>(() => TableGrid.FromCells(2000, 1024, [(0, 0, cell)]));
+
+        Assert.Contains("covered grid positions", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Grid_Dimensions_Must_Represent_The_Exclusive_Cell_Edge()
+    {
+        var cell = new TableCell(0, 0, int.MaxValue - 1, columnSpan: 2);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            TableGrid.FromCells(1, 0, [(0, cell.ColumnIndex, cell)]));
+    }
+
     private static readonly BColor Black = new(0, 0, 0);
     private static readonly BColor Red = new(255, 0, 0);
     private static readonly BColor Blue = new(0, 0, 255);
@@ -18,6 +99,33 @@ public sealed class TableGridTests
     private static TableCell Cell(int col, int colSpan = 1, int rowSpan = 1, CellBorders borders = default, BColor shading = default, bool isCont = false) =>
         new(paragraphIndex: col, paragraphCount: 1, columnIndex: col, columnSpan: colSpan, rowSpan: rowSpan,
             shading: shading, borders: borders, isRowSpanContinuation: isCont);
+
+    [Fact]
+    public void Grid_Geometry_Changes_Preserve_The_Cell_Payload()
+    {
+        var note = new CellNote("Source note");
+        var link = new CellHyperlink("https://example.test/receipt");
+        var original = new TableCell(0, 1, 0, columnSpan: 2, rowSpan: 2,
+            formula: "=1+2", numberFormat: "0.00", value: CellValue.FromNumber(3),
+            wrapText: true, note: note, hyperlink: link);
+        TableGrid grid = TableGrid.FromCells(2, 2, [(0, 0, original)]);
+
+        TableGrid[] results =
+        [
+            grid.SubGrid(1, 1, 1, 1), grid.Transpose(), grid.FlipHorizontal(), grid.FlipVertical(),
+            grid.InsertRow(1), grid.DeleteRow(0), grid.InsertColumn(1), grid.DeleteColumn(0),
+        ];
+        foreach (TableGrid result in results)
+        {
+            TableCell cell = Assert.Single(result.Cells);
+            Assert.Equal(original.Formula, cell.Formula);
+            Assert.Equal(original.NumberFormat, cell.NumberFormat);
+            Assert.Equal(original.Value, cell.Value);
+            Assert.True(cell.WrapText);
+            Assert.Same(note, cell.Note);
+            Assert.Same(link, cell.Hyperlink);
+        }
+    }
 
     [Fact]
     public void Empty_Grid_Has_Expected_Properties()

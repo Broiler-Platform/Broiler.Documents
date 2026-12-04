@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Broiler.Documents.Model;
+using Broiler.Graphics.Color;
 using Broiler.Graphics.Geometry;
+using Broiler.Graphics.Text;
 using Broiler.Graphics.Resources;
 using Xunit;
 
@@ -16,6 +18,26 @@ public sealed class SharedLayoutUnicodePriority3Tests
         return new DocumentLayout(new LayoutSettings(), images).Layout(
             document,
             new DocumentPageBox(width, height, 10, 10, 10, 10));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void An_Oversized_Word_Resplits_For_A_Narrower_Next_Band(bool sharedComposition)
+    {
+        const string text = "WWWWWWWWWW";
+        var font = new BFontStyle("sans-serif", 10);
+        double advance = BTextMeasurer.MeasureAdvance("W", font);
+        var piece = new LayoutPiece(text, font, BColor.Black, BColor.Empty, false, false,
+            null, null, advance * text.Length, 8, 2) { SourceOffset = 0 };
+        var wrapper = new LineWrapper(36);
+
+        var rows = wrapper.Wrap([LayoutToken.Single(piece)],
+            i => new TextBand(0, advance * (i == 0 ? 4.1 : 2.1)), bands: null,
+            useSharedComposition: sharedComposition);
+
+        Assert.Equal(["WWWW", "WW", "WW", "WW"], rows.Select(row => string.Concat(row.Select(item => item.Text))));
+        Assert.Equal([0, 4, 6, 8], rows.Select(row => row[0].SourceOffset));
     }
 
     #region 1. Non-Breaking Spaces in Pagination

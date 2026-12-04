@@ -73,6 +73,35 @@ public sealed class FormatCodeProjectorRobustnessTests
     }
 
     [Fact]
+    public void Shapes_Are_Grouped_By_Anchor_And_Keep_Their_Original_Removal_Indices()
+    {
+        var document = RichTextDocument.FromPlainText("one\ntwo\nthree").WithShapes([
+            new DocumentShape(2, 0, 0, 10, 10, geometry: ShapeGeometry.Ellipse),
+            new DocumentShape(0, 0, 0, 10, 10, geometry: ShapeGeometry.Line),
+            new DocumentShape(5, 0, 0, 10, 10, geometry: ShapeGeometry.Triangle),
+        ]);
+
+        FormatCodeProjection projection = FormatCodeProjector.Project(document,
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        var removals = projection.Tokens.Select(token => token.EditDescriptor?.RemovalIntent)
+            .OfType<RemoveFormatCodeShapeIntent>().ToArray();
+        Assert.Equal([1, 0, 2], removals.Select(intent => intent.ShapeIndex));
+        Assert.Equal([document.PositionAt(0, 0), document.PositionAt(2, 0), document.PositionAt(2, 0)],
+            removals.Select(intent => intent.Range.Start));
+    }
+
+    [Fact]
+    public void Many_Shapes_Are_Part_Of_The_Background_Projection_Threshold()
+    {
+        var shape = new DocumentShape(0, 0, 0, 10, 10);
+        var document = RichTextDocument.FromPlainText("text").WithShapes(
+            Enumerable.Repeat(shape, FormatCodeProjectionPolicy.MaxSynchronousStructuralUnits).ToArray());
+
+        Assert.True(FormatCodeProjectionPolicy.RecommendBackgroundProjection(document));
+    }
+
+    [Fact]
     public void Configured_Resource_Limits_Fail_Before_Expansion()
     {
         Assert.Throws<FormatCodeProjectionLimitException>(() => FormatCodeProjector.Project(
@@ -88,6 +117,50 @@ public sealed class FormatCodeProjectorRobustnessTests
             RichTextDocument.FromParagraphs(
                 [RichTextParagraph.Create("x", new InlineStyle { FontFamily = "long" })]),
             new FormatCodeProjectionOptions { MaxQuotedValueCharacters = 3 }, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public void Selected_Shape_Preview_Does_Not_Split_A_Supplementary_Scalar()
+    {
+        string prefix = new('a', 79);
+        var shape = new DocumentShape(0, 0, 0, 10, 10,
+            paragraphs: [RichTextParagraph.Plain("  " + prefix + "\U0001F7E5-more")]) { IsTextFrame = true };
+        var document = RichTextDocument.FromPlainText("body").WithShapes([shape]);
+
+        FormatCodeProjection result = FormatCodeProjector.Project(document,
+            new FormatCodeProjectionOptions { SelectedShape = shape }, TestContext.Current.CancellationToken);
+
+        Assert.Contains("text=\"" + prefix + "…\"", result.Text);
+    }
+
+    [Fact]
+    public void A_Shape_Preview_Trims_Blank_Text_After_An_Exact_Fit()
+    {
+        string prefix = new('a', 80);
+        var shape = new DocumentShape(0, 0, 0, 10, 10,
+            paragraphs: [RichTextParagraph.Plain(prefix), RichTextParagraph.Plain(new string(' ', 1024))])
+            { IsTextFrame = true };
+        var document = RichTextDocument.FromPlainText("body").WithShapes([shape]);
+
+        FormatCodeProjection result = FormatCodeProjector.Project(document,
+            new FormatCodeProjectionOptions { SelectedShape = shape }, TestContext.Current.CancellationToken);
+
+        Assert.Contains("text=\"" + prefix + "\"", result.Text);
+    }
+
+    [Fact]
+    public void An_Uninterrupted_Literal_Can_Fill_But_Not_Exceed_Its_Output_Limit()
+    {
+        const int limit = 2048;
+        var options = new FormatCodeProjectionOptions { MaxOutputCharacters = limit };
+        string exact = new('x', limit);
+
+        FormatCodeProjection result = FormatCodeProjector.Project(RichTextDocument.FromPlainText(exact), options,
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(exact, Assert.Single(result.Tokens).DisplayText);
+        Assert.Throws<FormatCodeProjectionLimitException>(() => FormatCodeProjector.Project(
+            RichTextDocument.FromPlainText(exact + "x"), options, TestContext.Current.CancellationToken));
     }
 
     [Fact]

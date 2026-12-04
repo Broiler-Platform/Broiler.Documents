@@ -124,12 +124,10 @@ public static class ScriptSupportStatus
         if (string.IsNullOrEmpty(text))
             return false;
 
-        for (int i = 0; i < text.Length;)
+        foreach (var scalar in text.EnumerateRunes())
         {
-            int cp = char.ConvertToUtf32(text, i);
-            if (IsUnsupportedScript(cp))
+            if (IsUnsupportedScript(scalar.Value))
                 return true;
-            i += char.IsSurrogatePair(text, i) ? 2 : 1;
         }
 
         return false;

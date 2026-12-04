@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using Broiler.Graphics.Color;
 
 namespace Broiler.Documents.Model;
@@ -106,14 +107,16 @@ public sealed class DocumentTable(
     /// <summary>One past the last paragraph the table covers.</summary>
     public int ParagraphEnd => ParagraphIndex + ParagraphCount;
 
-    public IReadOnlyList<TableRow> Rows { get; } = rows is null || rows.Count == 0 ? [] : [.. rows];
+    public IReadOnlyList<TableRow> Rows { get; } =
+        rows is null || rows.Count == 0 ? [] : Array.AsReadOnly<TableRow>([.. rows]);
 
     /// <summary>
     /// The grid's column widths in points, empty when the document stated none.
     /// A renderer with no widths divides the space it has evenly, which is what a
     /// word processor does with a table that states no grid.
     /// </summary>
-    public IReadOnlyList<double> ColumnWidths { get; } = columnWidths is null || columnWidths.Count == 0 ? [] : [.. columnWidths];
+    public IReadOnlyList<double> ColumnWidths { get; } =
+        columnWidths is null || columnWidths.Count == 0 ? [] : Array.AsReadOnly<double>([.. columnWidths]);
 
     /// <summary>The space between a cell's edge and its text, in points.</summary>
     public double CellPadding { get; } = Math.Max(0, cellPadding);
@@ -193,11 +196,17 @@ public sealed class DocumentTable(
 
     /// <summary>Returns a copy of this table with the specified sheet or table name.</summary>
     public DocumentTable WithName(string? newName) =>
+        CopyStructure(ParagraphIndex, ParagraphCount, Rows, ColumnWidths, newName);
+
+    internal DocumentTable WithStructure(int index, int count, IReadOnlyList<TableRow> rows, IReadOnlyList<double>? widths) =>
+        CopyStructure(index, count, rows, widths, Name);
+
+    private DocumentTable CopyStructure(int index, int count, IReadOnlyList<TableRow> rows, IReadOnlyList<double>? widths, string? newName) =>
         new DocumentTable(
-            ParagraphIndex,
-            ParagraphCount,
-            Rows,
-            ColumnWidths,
+            index,
+            count,
+            rows,
+            widths,
             CellPadding,
             Position,
             KeepWithNext,
@@ -348,8 +357,7 @@ public sealed class DocumentTable(
         // them. What the edit put back is body text: leaving the grid over it
         // would draw an empty table and lay the paragraph out inside no cell,
         // which is to say nowhere.
-        return held == 0 ? null : new DocumentTable(index, count, rows, ColumnWidths, CellPadding, Position,
-            KeepWithNext, PreferredWidth, WidthPercent, Alignment, LeftIndent, PageBreakBefore, ColumnBreakBefore, AutoFit, KeepTogether, Name, SpacingBefore, SpacingAfter);
+        return held == 0 ? null : WithStructure(index, count, rows, ColumnWidths);
     }
 
     /// <summary>
@@ -365,25 +373,7 @@ public sealed class DocumentTable(
         foreach (TableRow row in Rows)
             rows.Add(row.ShiftedBy(paragraphOffset));
 
-        return new DocumentTable(
-            ParagraphIndex + paragraphOffset,
-            ParagraphCount,
-            rows,
-            ColumnWidths,
-            CellPadding,
-            Position,
-            KeepWithNext,
-            PreferredWidth,
-            WidthPercent,
-            Alignment,
-            LeftIndent,
-            PageBreakBefore,
-            ColumnBreakBefore,
-            AutoFit,
-            KeepTogether,
-            Name,
-            SpacingBefore,
-            SpacingAfter);
+        return WithStructure(ParagraphIndex + paragraphOffset, ParagraphCount, rows, ColumnWidths);
     }
 
     /// <summary>
@@ -410,25 +400,7 @@ public sealed class DocumentTable(
             rows.Add(relocated);
         }
 
-        return held == 0 ? null : new DocumentTable(
-            index,
-            count,
-            rows,
-            ColumnWidths,
-            CellPadding,
-            Position,
-            KeepWithNext,
-            PreferredWidth,
-            WidthPercent,
-            Alignment,
-            LeftIndent,
-            PageBreakBefore,
-            ColumnBreakBefore,
-            AutoFit,
-            KeepTogether,
-            Name,
-            SpacingBefore,
-            SpacingAfter);
+        return held == 0 ? null : WithStructure(index, count, rows, ColumnWidths);
     }
 
     /// <summary>
@@ -671,9 +643,7 @@ public sealed class DocumentTable(
         newRows.Insert(toIndex, movingRow);
 
         if (sourceCount <= 0)
-            return new DocumentTable(ParagraphIndex, ParagraphCount, newRows, ColumnWidths, CellPadding, Position,
-                KeepWithNext, PreferredWidth, WidthPercent, Alignment, LeftIndent, PageBreakBefore, ColumnBreakBefore, AutoFit, KeepTogether,
-                spacingBefore: SpacingBefore, spacingAfter: SpacingAfter);
+            return WithStructure(ParagraphIndex, ParagraphCount, newRows, ColumnWidths);
 
         var remappedRows = new List<TableRow>(newRows.Count);
         foreach (TableRow row in newRows)
@@ -707,27 +677,10 @@ public sealed class DocumentTable(
                     cell.Padding,
                     cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
             }
-            remappedRows.Add(new TableRow(remappedCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
+            remappedRows.Add(row.WithCells(remappedCells));
         }
 
-        return new DocumentTable(
-            ParagraphIndex,
-            ParagraphCount,
-            remappedRows,
-            ColumnWidths,
-            CellPadding,
-            Position,
-            KeepWithNext,
-            PreferredWidth,
-            WidthPercent,
-            Alignment,
-            LeftIndent,
-            PageBreakBefore,
-            ColumnBreakBefore,
-            AutoFit,
-            KeepTogether,
-            spacingBefore: SpacingBefore,
-            spacingAfter: SpacingAfter);
+        return WithStructure(ParagraphIndex, ParagraphCount, remappedRows, ColumnWidths);
     }
 
     /// <summary>
@@ -779,7 +732,7 @@ public sealed class DocumentTable(
                 if (!cell.IsRowSpanContinuation)
                     running += cell.ParagraphCount;
             }
-            rowToInsert = new TableRow(anchoredCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext);
+            rowToInsert = row.WithCells(anchoredCells);
         }
         else
         {
@@ -822,7 +775,7 @@ public sealed class DocumentTable(
                     updatedCells.Add(cell);
                 }
             }
-            newRows.Add(new TableRow(updatedCells, existingRow.IsHeader, existingRow.MinHeight, existingRow.CanSplit, existingRow.ExactHeight, existingRow.KeepWithNext));
+            newRows.Add(existingRow.WithCells(updatedCells));
         }
 
         newRows.Add(rowToInsert);
@@ -832,142 +785,81 @@ public sealed class DocumentTable(
             newRows.Add(Rows[r].ShiftedBy(totalInserted));
         }
 
-        return new DocumentTable(
-            ParagraphIndex,
-            ParagraphCount + totalInserted,
-            newRows,
-            ColumnWidths,
-            CellPadding,
-            Position,
-            KeepWithNext,
-            PreferredWidth,
-            WidthPercent,
-            Alignment,
-            LeftIndent,
-            PageBreakBefore,
-            ColumnBreakBefore,
-            AutoFit,
-            KeepTogether,
-            spacingBefore: SpacingBefore,
-            spacingAfter: SpacingAfter);
+        return WithStructure(ParagraphIndex, ParagraphCount + totalInserted, newRows, ColumnWidths);
     }
 
     /// <summary>
     /// Deletes the row at <paramref name="atIndex"/>, reducing row spans and shifting subsequent paragraph indices.
     /// </summary>
-    public DocumentTable? DeleteRow(int atIndex)
+    public DocumentTable? DeleteRow(int atIndex) => DeleteRow(atIndex, null);
+
+    internal DocumentTable? DeleteRow(int atIndex, List<int>? paragraphSources)
     {
         if (atIndex < 0 || atIndex >= Rows.Count)
             return this;
-
         if (Rows.Count == 1)
             return null;
 
-        TableRow deletingRow = Rows[atIndex];
-        int removeStart = int.MaxValue;
-        int removeEnd = -1;
-        foreach (TableCell cell in deletingRow.Cells)
-        {
-            if (!cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
-            {
-                removeStart = Math.Min(removeStart, cell.ParagraphIndex);
-                removeEnd = Math.Max(removeEnd, cell.ParagraphEnd);
-            }
-        }
-
-        int totalRemoved = removeEnd > removeStart ? removeEnd - removeStart : 0;
-
+        var promotions = atIndex + 1 < Rows.Count
+            ? Rows[atIndex].Cells.Where(cell => !cell.IsRowSpanContinuation && cell.RowSpan > 1)
+                .ToDictionary(cell => cell.ColumnIndex, cell => WithReducedRowSpan(cell))
+            : [];
         var newRows = new List<TableRow>(Rows.Count - 1);
-        for (int r = 0; r < atIndex; r++)
+        int nextParagraph = ParagraphIndex;
+        for (int r = 0; r < Rows.Count; r++)
         {
+            if (r == atIndex)
+                continue;
+
             TableRow row = Rows[r];
-            var updatedCells = new List<TableCell>(row.Cells.Count);
-            foreach (TableCell cell in row.Cells)
+            IEnumerable<TableCell> sourceCells = row.Cells;
+            if (r == atIndex + 1 && promotions.Count > 0)
             {
-                if (r + cell.RowSpan > atIndex)
-                {
-                    updatedCells.Add(new TableCell(
-                        cell.ParagraphIndex,
-                        cell.ParagraphCount,
-                        cell.ColumnIndex,
-                        cell.ColumnSpan,
-                        Math.Max(1, cell.RowSpan - 1),
-                        cell.Shading,
-                        cell.Borders,
-                        cell.IsRowSpanContinuation,
-                        cell.Tables,
-                        cell.Padding,
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
-                }
-                else
-                {
-                    updatedCells.Add(cell);
-                }
+                sourceCells = sourceCells
+                    .Where(cell => !cell.IsRowSpanContinuation || !promotions.ContainsKey(cell.ColumnIndex))
+                    .Concat(promotions.Values).OrderBy(cell => cell.ColumnIndex);
             }
-            newRows.Add(new TableRow(updatedCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
+
+            var updatedCells = new List<TableCell>(row.Cells.Count);
+            foreach (TableCell original in sourceCells)
+            {
+                TableCell cell = r < atIndex && !original.IsRowSpanContinuation && original.RowSpan > atIndex - r
+                    ? WithReducedRowSpan(original)
+                    : original;
+                updatedCells.Add(cell.ShiftedBy(nextParagraph - cell.ParagraphIndex));
+                if (cell.IsRowSpanContinuation)
+                    continue;
+
+                if (paragraphSources is not null)
+                {
+                    for (int p = 0; p < cell.ParagraphCount; p++)
+                        paragraphSources.Add(cell.ParagraphIndex + p);
+                }
+                nextParagraph += cell.ParagraphCount;
+            }
+            newRows.Add(row.WithCells(updatedCells));
         }
 
-        for (int r = atIndex + 1; r < Rows.Count; r++)
-        {
-            TableRow row = Rows[r];
-            var updatedCells = new List<TableCell>(row.Cells.Count);
-            foreach (TableCell cell in row.Cells)
-            {
-                if (r == atIndex + 1 && cell.IsRowSpanContinuation)
-                {
-                    TableCell? parentCell = deletingRow.Cells.FirstOrDefault(c => c.ColumnIndex == cell.ColumnIndex);
-                    if (parentCell is not null && parentCell.RowSpan > 1)
-                    {
-                        updatedCells.Add(new TableCell(
-                            parentCell.ParagraphIndex,
-                            parentCell.ParagraphCount,
-                            parentCell.ColumnIndex,
-                            parentCell.ColumnSpan,
-                            parentCell.RowSpan - 1,
-                            parentCell.Shading,
-                            parentCell.Borders,
-                            isRowSpanContinuation: false,
-                            parentCell.Tables,
-                            parentCell.Padding,
-                            parentCell.VerticalAlignment, parentCell.Formula, parentCell.NumberFormat));
-                        continue;
-                    }
-                }
+        return WithStructure(ParagraphIndex, nextParagraph - ParagraphIndex, newRows, ColumnWidths);
 
-                updatedCells.Add(cell.ShiftedBy(-totalRemoved));
-            }
-            newRows.Add(new TableRow(updatedCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
-        }
-
-        return new DocumentTable(
-            ParagraphIndex,
-            Math.Max(0, ParagraphCount - totalRemoved),
-            newRows,
-            ColumnWidths,
-            CellPadding,
-            Position,
-            KeepWithNext,
-            PreferredWidth,
-            WidthPercent,
-            Alignment,
-            LeftIndent,
-            PageBreakBefore,
-            ColumnBreakBefore,
-            AutoFit,
-            KeepTogether,
-            spacingBefore: SpacingBefore,
-            spacingAfter: SpacingAfter);
+        static TableCell WithReducedRowSpan(TableCell cell) =>
+            new(cell.ParagraphIndex, cell.ParagraphCount, cell.ColumnIndex, cell.ColumnSpan, cell.RowSpan - 1,
+                cell.Shading, cell.Borders, cell.IsRowSpanContinuation, cell.Tables, cell.Padding, cell.VerticalAlignment,
+                cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink);
     }
 
     /// <summary>
     /// Inserts a new column at <paramref name="atIndex"/>, adjusting column indices, spans, widths, and paragraph ranges.
     /// </summary>
-    public DocumentTable InsertColumn(int atIndex, double width = 0, int paragraphsPerCell = 1)
+    public DocumentTable InsertColumn(int atIndex, double width = 0, int paragraphsPerCell = 1) =>
+        InsertColumn(atIndex, width, paragraphsPerCell, out _);
+
+    internal DocumentTable InsertColumn(int atIndex, double width, int paragraphsPerCell, out int target)
     {
         int maxCols = ColumnWidths.Count > 0
             ? ColumnWidths.Count
             : (Rows.Count > 0 ? Rows.Max(r => r.Cells.Count) : 0);
-        int target = Math.Clamp(atIndex, 0, maxCols);
+        target = Math.Clamp(atIndex, 0, maxCols);
 
         List<double>? newWidths = null;
         if (ColumnWidths.Count > 0)
@@ -1035,7 +927,7 @@ public sealed class DocumentTable(
                 newCells.Add(new TableCell(0, paragraphsPerCell, columnIndex: target));
             }
 
-            modifiedRows.Add(new TableRow(newCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
+            modifiedRows.Add(row.WithCells(newCells));
         }
 
         int running = ParagraphIndex;
@@ -1071,27 +963,10 @@ public sealed class DocumentTable(
 
                 running += cellCount;
             }
-            reanchoredRows.Add(new TableRow(reanchoredCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
+            reanchoredRows.Add(row.WithCells(reanchoredCells));
         }
 
-        return new DocumentTable(
-            ParagraphIndex,
-            running - ParagraphIndex,
-            reanchoredRows,
-            newWidths,
-            CellPadding,
-            Position,
-            KeepWithNext,
-            PreferredWidth,
-            WidthPercent,
-            Alignment,
-            LeftIndent,
-            PageBreakBefore,
-            ColumnBreakBefore,
-            AutoFit,
-            KeepTogether,
-            spacingBefore: SpacingBefore,
-            spacingAfter: SpacingAfter);
+        return WithStructure(ParagraphIndex, running - ParagraphIndex, reanchoredRows, newWidths);
     }
 
     /// <summary>
@@ -1178,7 +1053,7 @@ public sealed class DocumentTable(
                     newCells.Add(cell);
                 }
             }
-            modifiedRows.Add(new TableRow(newCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
+            modifiedRows.Add(row.WithCells(newCells));
         }
 
         int running = ParagraphIndex;
@@ -1214,27 +1089,10 @@ public sealed class DocumentTable(
 
                 running += cellCount;
             }
-            reanchoredRows.Add(new TableRow(reanchoredCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
+            reanchoredRows.Add(row.WithCells(reanchoredCells));
         }
 
-        return new DocumentTable(
-            ParagraphIndex,
-            running - ParagraphIndex,
-            reanchoredRows,
-            newWidths,
-            CellPadding,
-            Position,
-            KeepWithNext,
-            PreferredWidth,
-            WidthPercent,
-            Alignment,
-            LeftIndent,
-            PageBreakBefore,
-            ColumnBreakBefore,
-            AutoFit,
-            KeepTogether,
-            spacingBefore: SpacingBefore,
-            spacingAfter: SpacingAfter);
+        return WithStructure(ParagraphIndex, running - ParagraphIndex, reanchoredRows, newWidths);
     }
 
     /// <summary>
@@ -1242,7 +1100,10 @@ public sealed class DocumentTable(
     /// across <paramref name="rowSpan"/> rows and <paramref name="columnSpan"/> columns.
     /// Preserves all cell paragraphs and nested tables inside the root cell.
     /// </summary>
-    public DocumentTable MergeCells(int startRow, int startColumn, int rowSpan, int columnSpan)
+    public DocumentTable MergeCells(int startRow, int startColumn, int rowSpan, int columnSpan) =>
+        MergeCells(startRow, startColumn, rowSpan, columnSpan, null);
+
+    internal DocumentTable MergeCells(int startRow, int startColumn, int rowSpan, int columnSpan, List<int>? paragraphSources)
     {
         if (startRow < 0 || startRow >= Rows.Count || startColumn < 0 || rowSpan < 1 || columnSpan < 1)
             return this;
@@ -1254,7 +1115,7 @@ public sealed class DocumentTable(
 
         TableCell? rootCell = null;
         int totalParas = 0;
-        var collectedTables = new List<DocumentTable>();
+        var mergedSources = new List<TableCell>();
 
         for (int r = startRow; r < endRow; r++)
         {
@@ -1268,17 +1129,17 @@ public sealed class DocumentTable(
                     if (!cell.IsRowSpanContinuation)
                     {
                         totalParas += cell.ParagraphCount;
-                        if (cell.Tables.Count > 0)
-                            collectedTables.AddRange(cell.Tables);
+                        mergedSources.Add(cell);
                     }
                 }
             }
         }
 
-        if (rootCell is null)
+        if (rootCell is null || rootCell.IsRowSpanContinuation)
             return this;
 
         var newRows = new List<TableRow>(Rows.Count);
+        TableCell? mergedRoot = null;
         for (int r = 0; r < Rows.Count; r++)
         {
             TableRow row = Rows[r];
@@ -1295,7 +1156,7 @@ public sealed class DocumentTable(
                 {
                     if (cell.ColumnIndex == startColumn)
                     {
-                        newCells.Add(new TableCell(
+                        mergedRoot = new TableCell(
                             cell.ParagraphIndex,
                             totalParas,
                             startColumn,
@@ -1304,9 +1165,10 @@ public sealed class DocumentTable(
                             rootCell.Shading,
                             rootCell.Borders,
                             isRowSpanContinuation: false,
-                            collectedTables.Count > 0 ? collectedTables : null,
+                            tables: null,
                             rootCell.Padding,
-                            rootCell.VerticalAlignment));
+                            rootCell.VerticalAlignment);
+                        newCells.Add(mergedRoot);
                     }
                     else if (cell.ColumnIndex > startColumn && cell.ColumnIndex < startColumn + columnSpan)
                     {
@@ -1348,7 +1210,7 @@ public sealed class DocumentTable(
                     }
                 }
             }
-            newRows.Add(new TableRow(newCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
+            newRows.Add(row.WithCells(newCells));
         }
 
         int running = ParagraphIndex;
@@ -1363,10 +1225,33 @@ public sealed class DocumentTable(
                 int newStart = running;
 
                 List<DocumentTable>? relocatedTables = null;
-                if (cell.Tables.Count > 0)
+                if (ReferenceEquals(cell, mergedRoot))
                 {
-                    int delta = newStart - oldStart;
-                    relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
+                    int destination = newStart;
+                    foreach (TableCell source in mergedSources)
+                    {
+                        foreach (DocumentTable nested in source.Tables)
+                            (relocatedTables ??= []).Add(nested.ShiftedBy(destination - source.ParagraphIndex));
+                        if (paragraphSources is not null)
+                        {
+                            for (int p = 0; p < source.ParagraphCount; p++)
+                                paragraphSources.Add(source.ParagraphIndex + p);
+                        }
+                        destination += source.ParagraphCount;
+                    }
+                }
+                else
+                {
+                    if (cell.Tables.Count > 0)
+                    {
+                        int delta = newStart - oldStart;
+                        relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
+                    }
+                    if (paragraphSources is not null)
+                    {
+                        for (int p = 0; p < cellCount; p++)
+                            paragraphSources.Add(oldStart + p);
+                    }
                 }
 
                 reanchoredCells.Add(new TableCell(
@@ -1384,33 +1269,20 @@ public sealed class DocumentTable(
 
                 running += cellCount;
             }
-            reanchoredRows.Add(new TableRow(reanchoredCells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
+            reanchoredRows.Add(row.WithCells(reanchoredCells));
         }
 
-        return new DocumentTable(
-            ParagraphIndex,
-            running - ParagraphIndex,
-            reanchoredRows,
-            ColumnWidths,
-            CellPadding,
-            Position,
-            KeepWithNext,
-            PreferredWidth,
-            WidthPercent,
-            Alignment,
-            LeftIndent,
-            PageBreakBefore,
-            ColumnBreakBefore,
-            AutoFit,
-            KeepTogether,
-            spacingBefore: SpacingBefore,
-            spacingAfter: SpacingAfter);
+        return WithStructure(ParagraphIndex, running - ParagraphIndex, reanchoredRows, ColumnWidths);
     }
 
     /// <summary>
     /// Splits the cell at (<paramref name="row"/>, <paramref name="column"/>), restoring individual cells if previously merged.
     /// </summary>
-    public DocumentTable SplitCell(int row, int column, int horizontalSplit = 1, int verticalSplit = 1, int newParagraphsPerSplit = 1)
+    public DocumentTable SplitCell(int row, int column, int horizontalSplit = 1, int verticalSplit = 1, int newParagraphsPerSplit = 1) =>
+        SplitCell(row, column, horizontalSplit, verticalSplit, newParagraphsPerSplit, null);
+
+    internal DocumentTable SplitCell(int row, int column, int horizontalSplit, int verticalSplit, int newParagraphsPerSplit,
+        List<int?>? paragraphSources)
     {
         if (row < 0 || row >= Rows.Count || column < 0)
             return this;
@@ -1434,6 +1306,8 @@ public sealed class DocumentTable(
         if (rs == 1 && cs == 1 && horizontalSplit <= 1 && verticalSplit <= 1)
             return this;
 
+        HashSet<TableCell>? introduced = paragraphSources is null ? null : [];
+
         if (rs == 1 && cs == 1 && horizontalSplit > 1)
         {
             var newRows = new List<TableRow>(Rows.Count);
@@ -1451,7 +1325,7 @@ public sealed class DocumentTable(
                 {
                     if (cell.ColumnIndex == column && !cell.IsRowSpanContinuation)
                     {
-                        newCells.Add(new TableCell(
+                        var root = new TableCell(
                             cell.ParagraphIndex,
                             Math.Max(1, cell.ParagraphCount),
                             column,
@@ -1462,11 +1336,12 @@ public sealed class DocumentTable(
                             isRowSpanContinuation: false,
                             cell.Tables,
                             cell.Padding,
-                            cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                            cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink);
+                        newCells.Add(cell.ParagraphCount == 0 ? Introduced(root) : root);
 
                         for (int h = 1; h < horizontalSplit; h++)
                         {
-                            newCells.Add(new TableCell(
+                            newCells.Add(Introduced(new TableCell(
                                 cell.ParagraphIndex,
                                 newParagraphsPerSplit,
                                 column + h,
@@ -1477,7 +1352,7 @@ public sealed class DocumentTable(
                                 isRowSpanContinuation: false,
                                 tables: null,
                                 cell.Padding,
-                                cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                                cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink)));
                         }
                     }
                     else if (cell.ColumnIndex > column)
@@ -1500,63 +1375,10 @@ public sealed class DocumentTable(
                         newCells.Add(cell);
                     }
                 }
-                newRows.Add(new TableRow(newCells, tableRow.IsHeader, tableRow.MinHeight, tableRow.CanSplit, tableRow.ExactHeight, tableRow.KeepWithNext));
+                newRows.Add(tableRow.WithCells(newCells));
             }
 
-            int running = ParagraphIndex;
-            var reanchoredRows = new List<TableRow>(newRows.Count);
-            foreach (TableRow tableRow in newRows)
-            {
-                var reanchoredCells = new List<TableCell>(tableRow.Cells.Count);
-                foreach (TableCell cell in tableRow.Cells.OrderBy(c => c.ColumnIndex))
-                {
-                    int cellCount = cell.IsRowSpanContinuation ? 0 : cell.ParagraphCount;
-                    int oldStart = cell.ParagraphIndex;
-                    int newStart = running;
-
-                    List<DocumentTable>? relocatedTables = null;
-                    if (cell.Tables.Count > 0)
-                    {
-                        int delta = newStart - oldStart;
-                        relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
-                    }
-
-                    reanchoredCells.Add(new TableCell(
-                        newStart,
-                        cellCount,
-                        cell.ColumnIndex,
-                        cell.ColumnSpan,
-                        cell.RowSpan,
-                        cell.Shading,
-                        cell.Borders,
-                        cell.IsRowSpanContinuation,
-                        relocatedTables,
-                        cell.Padding,
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
-
-                    running += cellCount;
-                }
-                reanchoredRows.Add(new TableRow(reanchoredCells, tableRow.IsHeader, tableRow.MinHeight, tableRow.CanSplit, tableRow.ExactHeight, tableRow.KeepWithNext));
-            }
-
-            return new DocumentTable(
-                ParagraphIndex,
-                running - ParagraphIndex,
-                reanchoredRows,
-                ColumnWidths,
-                CellPadding,
-                Position,
-                KeepWithNext,
-                PreferredWidth,
-                WidthPercent,
-                Alignment,
-                LeftIndent,
-                PageBreakBefore,
-                ColumnBreakBefore,
-                AutoFit,
-                KeepTogether,
-                spacingBefore: SpacingBefore,
-                spacingAfter: SpacingAfter);
+            return Reanchor(newRows);
         }
 
         if (rs > 1 || cs > 1)
@@ -1576,7 +1398,7 @@ public sealed class DocumentTable(
                 {
                     if (r == row && cell.ColumnIndex == column)
                     {
-                        newCells.Add(new TableCell(
+                        var root = new TableCell(
                             cell.ParagraphIndex,
                             Math.Max(1, cell.ParagraphCount),
                             column,
@@ -1587,11 +1409,12 @@ public sealed class DocumentTable(
                             isRowSpanContinuation: false,
                             cell.Tables,
                             cell.Padding,
-                            cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                            cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink);
+                        newCells.Add(cell.ParagraphCount == 0 ? Introduced(root) : root);
 
                         for (int c = 1; c < cs; c++)
                         {
-                            newCells.Add(new TableCell(
+                            newCells.Add(Introduced(new TableCell(
                                 cell.ParagraphIndex,
                                 newParagraphsPerSplit,
                                 column + c,
@@ -1602,14 +1425,14 @@ public sealed class DocumentTable(
                                 isRowSpanContinuation: false,
                                 tables: null,
                                 cell.Padding,
-                                cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                                cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink)));
                         }
                     }
                     else if (r > row && cell.ColumnIndex == column && cell.IsRowSpanContinuation)
                     {
                         for (int c = 0; c < cs; c++)
                         {
-                            newCells.Add(new TableCell(
+                            newCells.Add(Introduced(new TableCell(
                                 cell.ParagraphIndex,
                                 newParagraphsPerSplit,
                                 column + c,
@@ -1620,7 +1443,7 @@ public sealed class DocumentTable(
                                 isRowSpanContinuation: false,
                                 tables: null,
                                 targetCell.Padding,
-                                targetCell.VerticalAlignment));
+                                targetCell.VerticalAlignment)));
                         }
                     }
                     else
@@ -1628,9 +1451,22 @@ public sealed class DocumentTable(
                         newCells.Add(cell);
                     }
                 }
-                newRows.Add(new TableRow(newCells, tableRow.IsHeader, tableRow.MinHeight, tableRow.CanSplit, tableRow.ExactHeight, tableRow.KeepWithNext));
+                newRows.Add(tableRow.WithCells(newCells));
             }
 
+            return Reanchor(newRows);
+        }
+
+        return this;
+
+        TableCell Introduced(TableCell cell)
+        {
+            introduced?.Add(cell);
+            return cell;
+        }
+
+        DocumentTable Reanchor(List<TableRow> newRows)
+        {
             int running = ParagraphIndex;
             var reanchoredRows = new List<TableRow>(newRows.Count);
             foreach (TableRow tableRow in newRows)
@@ -1662,35 +1498,23 @@ public sealed class DocumentTable(
                         cell.Padding,
                         cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
 
+                    if (paragraphSources is not null)
+                    {
+                        bool isNew = introduced!.Contains(cell);
+                        for (int p = 0; p < cellCount; p++)
+                            paragraphSources.Add(isNew ? null : oldStart + p);
+                    }
                     running += cellCount;
                 }
-                reanchoredRows.Add(new TableRow(reanchoredCells, tableRow.IsHeader, tableRow.MinHeight, tableRow.CanSplit, tableRow.ExactHeight, tableRow.KeepWithNext));
+                reanchoredRows.Add(tableRow.WithCells(reanchoredCells));
             }
 
-            return new DocumentTable(
-                ParagraphIndex,
-                running - ParagraphIndex,
-                reanchoredRows,
-                ColumnWidths,
-                CellPadding,
-                Position,
-                KeepWithNext,
-                PreferredWidth,
-                WidthPercent,
-                Alignment,
-                LeftIndent,
-                PageBreakBefore,
-                ColumnBreakBefore,
-                AutoFit,
-                KeepTogether,
-                spacingBefore: SpacingBefore,
-                spacingAfter: SpacingAfter);
+            return WithStructure(ParagraphIndex, running - ParagraphIndex, reanchoredRows, ColumnWidths);
         }
-
-        return this;
     }
 
     private TableGrid? _grid;
+    private object? _gridLock;
 
     /// <summary>
     /// Gets the 2D grid transformation and sparse matrix representation of this table.
@@ -1700,7 +1524,8 @@ public sealed class DocumentTable(
     /// <summary>
     /// Constructs or returns the cached 2D grid representation of this table.
     /// </summary>
-    public TableGrid ToGrid() => _grid ??= TableGrid.FromTable(this);
+    public TableGrid ToGrid() => Volatile.Read(ref _grid) ??
+        LazyInitializer.EnsureInitialized(ref _grid, ref _gridLock, () => TableGrid.FromTable(this));
 
     /// <summary>
     /// Returns the cell covering the 2D grid coordinates (row, column), or null if empty or out of bounds.
@@ -1733,7 +1558,8 @@ public sealed class TableRow(IReadOnlyList<TableCell> cells, bool isHeader = fal
     /// <summary>Whether this row or its group is collapsed.</summary>
     public bool IsCollapsed { get; init; } = isCollapsed;
 
-    public IReadOnlyList<TableCell> Cells { get; } = cells is null || cells.Count == 0 ? [] : [.. cells];
+    public IReadOnlyList<TableCell> Cells { get; } =
+        cells is null || cells.Count == 0 ? [] : Array.AsReadOnly<TableCell>([.. cells]);
 
     /// <summary>True for a row the document marks as repeating at the top of a page.</summary>
     public bool IsHeader { get; } = isHeader;
@@ -1775,12 +1601,15 @@ public sealed class TableRow(IReadOnlyList<TableCell> cells, bool isHeader = fal
     /// <summary>Prevent page breaks between this row and the next row when both fit on a page.</summary>
     public bool KeepWithNext { get; } = keepWithNext;
 
+    internal TableRow WithCells(IReadOnlyList<TableCell> cells) =>
+        new(cells, IsHeader, MinHeight, CanSplit, ExactHeight, KeepWithNext, IsHidden, OutlineLevel, IsCollapsed);
+
     internal TableRow Shifted(int at, int removed, int inserted, RangeAffinity affinity = RangeAffinity.Default)
     {
         var cells = new List<TableCell>(Cells.Count);
         foreach (TableCell cell in Cells)
             cells.Add(cell.Shifted(at, removed, inserted, affinity));
-        return new TableRow(cells, IsHeader, MinHeight, CanSplit, ExactHeight, KeepWithNext, IsHidden, OutlineLevel, IsCollapsed);
+        return WithCells(cells);
     }
 
     internal TableRow ShiftedBy(int paragraphOffset)
@@ -1792,7 +1621,7 @@ public sealed class TableRow(IReadOnlyList<TableCell> cells, bool isHeader = fal
         foreach (TableCell cell in Cells)
             cells.Add(cell.ShiftedBy(paragraphOffset));
 
-        return new TableRow(cells, IsHeader, MinHeight, CanSplit, ExactHeight, KeepWithNext, IsHidden, OutlineLevel, IsCollapsed);
+        return WithCells(cells);
     }
 
     internal TableRow RelocateParagraphs(int sourceStart, int sourceCount, int destinationIndex)
@@ -1801,7 +1630,7 @@ public sealed class TableRow(IReadOnlyList<TableCell> cells, bool isHeader = fal
         foreach (TableCell cell in Cells)
             cells.Add(cell.RelocateParagraphs(sourceStart, sourceCount, destinationIndex));
 
-        return new TableRow(cells, IsHeader, MinHeight, CanSplit, ExactHeight, KeepWithNext, IsHidden, OutlineLevel, IsCollapsed);
+        return WithCells(cells);
     }
 }
 

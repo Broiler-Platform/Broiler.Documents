@@ -23,6 +23,27 @@ public sealed class RevisionDisplayTests
         paragraph.WithMarkStyle(paragraph.MarkStyle with { Revision = DeletedByAnna });
 
     [Fact]
+    public void Removing_Several_Deleted_Runs_Rebases_Soft_Page_Markers_And_Normalizes_Text()
+    {
+        var paragraph = RichTextParagraph.Plain("a")
+            .Append(RichTextParagraph.Create("XX", Marked(DeletedByAnna)))
+            .Append(RichTextParagraph.Plain("b"))
+            .Append(RichTextParagraph.Create("YY", Marked(DeletedByBen)))
+            .Append(RichTextParagraph.Plain("c"))
+            .WithParagraphStyle(ParagraphStyle.Default with { SoftPageMarkerOffsets = [0, 2, 3, 4, 5, 6, 7] });
+        var unchanged = RichTextParagraph.Plain("outside");
+        var document = RichTextDocument.FromParagraphs([paragraph, unchanged]).WithShowsRevisions(false);
+
+        var projected = RevisionDisplay.HideDeletions(document);
+
+        Assert.Equal("abc", projected.Paragraphs[0].Text);
+        Assert.Equal([0, 1, 1, 2, 2, 2, 3], projected.Paragraphs[0].Style.SoftPageMarkerOffsets.ToArray());
+        Assert.Equal(3, Assert.Single(projected.Paragraphs[0].Runs).Length);
+        Assert.Same(unchanged, projected.Paragraphs[1]);
+        Assert.Equal("aXXbYYc", document.Paragraphs[0].Text);
+    }
+
+    [Fact]
     public void A_Page_Break_Inside_A_Deletion_Disappears_With_It()
     {
         var deleted = WithDeletedMark(RichTextParagraph.Empty.WithParagraphStyle(

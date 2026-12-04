@@ -1,4 +1,5 @@
 using System.Linq;
+using Broiler.Documents.Model.Spreadsheets;
 using Broiler.Graphics.Color;
 
 namespace Broiler.Documents.Model.Tests;
@@ -343,6 +344,148 @@ public sealed class TableShiftTests
     }
 
     [Fact]
+    public void Document_Column_Insertion_Preserves_Each_Source_Paragraph()
+    {
+        RichTextDocument doc = Create2x2Doc();
+
+        RichTextDocument inserted = doc.InsertTableColumn(doc.Tables[0], 1, paragraphFactory:
+            (row, column) => RichTextParagraph.Plain($"new_{row}_{column}"));
+
+        Assert.Equal(["r0c0", "new_0_1", "r0c1", "r1c0", "new_1_1", "r1c1"], inserted.Paragraphs.Select(p => p.Text));
+        Assert.True(Assert.Single(inserted.Tables).ValidateParagraphInvariants(out string? error), error);
+    }
+
+    [Fact]
+    public void Document_Column_Deletion_Preserves_A_Shrinking_Merge_Root()
+    {
+        var table = new DocumentTable(0, 2,
+            [new TableRow([new TableCell(0, 1, 0, columnSpan: 2), new TableCell(1, 1, 2)])], [100, 100, 100]);
+        var doc = RichTextDocument.FromPlainText("Merged\nFollowing").WithTables([table]);
+
+        RichTextDocument updated = doc.DeleteTableColumn(table, 0);
+
+        Assert.Equal(["Merged", "Following"], updated.Paragraphs.Select(p => p.Text));
+        DocumentTable remaining = Assert.Single(updated.Tables);
+        Assert.Equal(1, remaining.Rows[0].Cells[0].ColumnSpan);
+        Assert.True(remaining.ValidateParagraphInvariants(out string? error), error);
+    }
+
+    [Fact]
+    public void Deleting_The_Only_Column_Removes_All_Rows_And_Keeps_Neighboring_Paragraphs()
+    {
+        var table = new DocumentTable(1, 2,
+            [new TableRow([new TableCell(1, 1, 0)]), new TableRow([new TableCell(2, 1, 0)])], [100]);
+        var doc = RichTextDocument.FromPlainText("Before\nFirst cell\nSecond cell\nAfter").WithTables([table]);
+
+        RichTextDocument updated = doc.DeleteTableColumn(table, 0);
+
+        Assert.Empty(updated.Tables);
+        Assert.Equal(["Before", "After"], updated.Paragraphs.Select(p => p.Text));
+    }
+
+    [Fact]
+    public void Document_Cell_Split_Adds_Blank_Paragraphs_Before_Preserving_The_Remainder()
+    {
+        RichTextDocument doc = Create2x2Doc();
+
+        RichTextDocument split = doc.SplitTableCell(doc.Tables[0], 0, 0, horizontalSplit: 2);
+
+        Assert.Equal(["r0c0", "", "r0c1", "r1c0", "r1c1"], split.Paragraphs.Select(p => p.Text));
+        Assert.True(Assert.Single(split.Tables).ValidateParagraphInvariants(out string? error), error);
+    }
+
+    [Fact]
+    public void Splitting_A_Merged_Cell_Preserves_Contents_And_The_Adjacent_Cell()
+    {
+        var table = new DocumentTable(0, 3,
+            [
+                new TableRow([new TableCell(0, 2, 0, rowSpan: 2), new TableCell(2, 0, 1)]),
+                new TableRow([new TableCell(0, 0, 0, isRowSpanContinuation: true), new TableCell(2, 1, 1)]),
+            ],
+            [100, 100]);
+        var doc = RichTextDocument.FromPlainText("Merged first\nMerged second\nAdjacent").WithTables([table]);
+
+        RichTextDocument split = doc.SplitTableCell(table, 0, 0);
+
+        Assert.Equal(["Merged first", "Merged second", "", "Adjacent"], split.Paragraphs.Select(p => p.Text));
+        Assert.True(Assert.Single(split.Tables).ValidateParagraphInvariants(out string? error), error);
+    }
+
+    [Fact]
+    public void Partial_Width_Merge_Collects_Only_The_Selected_Content_And_Anchors()
+    {
+        var nested = new DocumentTable(3, 1, [new TableRow([new TableCell(3, 1, 0)])]);
+        var table = new DocumentTable(0, 6,
+            [
+                new TableRow([new TableCell(0, 1, 0), new TableCell(1, 1, 1), new TableCell(2, 1, 2)]),
+                new TableRow([new TableCell(3, 1, 0, tables: [nested]), new TableCell(4, 1, 1), new TableCell(5, 1, 2)]),
+            ],
+            [100, 100, 100]);
+        var pageShape = new DocumentShape(3, 0, 0, 10, 10, anchorPage: 1);
+        var document = RichTextDocument.FromPlainText("A\nB\nC\nD\nE\nF\nAfter").WithTables([table])
+            .WithShapes([new DocumentShape(3, 0, 0, 10, 10), pageShape]);
+
+        RichTextDocument updated = document.MergeTableCells(table, 0, 0, 2, 2);
+
+        Assert.Equal(["A", "B", "D", "E", "C", "F", "After"], updated.Paragraphs.Select(paragraph => paragraph.Text));
+        DocumentTable merged = Assert.Single(updated.Tables);
+        Assert.True(merged.ValidateParagraphInvariants(out string? error), error);
+        Assert.Equal(2, Assert.Single(merged.Rows[0].Cells[0].Tables).ParagraphIndex);
+        Assert.Equal(4, merged.Rows[0].Cells[1].ParagraphIndex);
+        Assert.Equal(2, updated.Shapes[0].ParagraphIndex);
+        Assert.Same(pageShape, updated.Shapes[1]);
+    }
+
+    [Fact]
+    public void Partial_Width_Merge_Does_Not_Move_Content_Across_A_Section_Boundary()
+    {
+        var table = new DocumentTable(0, 4,
+            [
+                new TableRow([new TableCell(0, 1, 0), new TableCell(1, 1, 1)]),
+                new TableRow([new TableCell(2, 1, 0), new TableCell(3, 1, 1)]),
+            ]);
+        var document = RichTextDocument.FromPlainText("A\nB\nC\nD").WithTables([table])
+            .WithSections([new DocumentSection(2, 2, 1, 0, hidden: true)]);
+
+        Assert.Same(document, document.MergeTableCells(table, 0, 0, 2, 1));
+    }
+
+    [Fact]
+    public void Rebuilding_A_Table_Preserves_Sheet_And_Row_Metadata()
+    {
+        var filter = new SpreadsheetAutoFilter(new CellRangeAddress(new(0, 0), new(1, 0)));
+        var table = new DocumentTable(0, 2,
+            [
+                new TableRow([new TableCell(0, 1, 0, formula: "=1+2")], isHidden: true, outlineLevel: 2, isCollapsed: true),
+                new TableRow([new TableCell(1, 1, 0)]),
+            ],
+            [100], name: "Budget")
+        {
+            AutoFilter = filter,
+            Columns = [new SpreadsheetColumn(0, width: 100, outlineLevel: 1)],
+            ShowGridlines = false,
+            FrozenRows = 1,
+        };
+        var document = RichTextDocument.FromPlainText("Pending\nLine").WithTables([table]);
+
+        var shifted = table.ShiftedBy(1);
+        var moved = document.MoveTableRow(table, 0, 1).Tables[0];
+        var evaluated = document.EvaluateTableFormulas(table).Document.Tables[0];
+
+        foreach (DocumentTable rebuilt in new[] { shifted, moved, evaluated })
+        {
+            Assert.Equal("Budget", rebuilt.Name);
+            Assert.Same(filter, rebuilt.AutoFilter);
+            Assert.Same(table.Columns, rebuilt.Columns);
+            Assert.False(rebuilt.ShowGridlines);
+            Assert.Equal(1, rebuilt.FrozenRows);
+            TableRow row = Assert.Single(rebuilt.Rows, row => row.IsHidden);
+            Assert.Equal(2, row.OutlineLevel);
+            Assert.True(row.IsCollapsed);
+        }
+    }
+
+    [Fact]
     public void RichTextDocument_MoveTableRow_RearrangesParagraphsAndTable()
     {
         RichTextDocument doc = Create2x2Doc();
@@ -376,6 +519,31 @@ public sealed class TableShiftTests
         Assert.Equal("new_1", updated.Paragraphs[3].Text);
         Assert.Equal("r1c0", updated.Paragraphs[4].Text);
         Assert.Equal("r1c1", updated.Paragraphs[5].Text);
+    }
+
+    [Fact]
+    public void Deleting_A_Merged_Root_Row_Keeps_The_Continuing_Cell_Content()
+    {
+        var note = new CellNote("Keep with merged cell");
+        var table = new DocumentTable(1, 3,
+            [
+                new TableRow([new TableCell(1, 1, 0, rowSpan: 2, note: note), new TableCell(2, 1, 1)]),
+                new TableRow([new TableCell(1, 0, 0, isRowSpanContinuation: true), new TableCell(3, 1, 1)]),
+            ]);
+        var source = RichTextDocument.FromPlainText("Before\nSpanning\nDelete this\nKeep this\nAfter")
+            .WithTables([table])
+            .WithShapes([new DocumentShape(1, 0, 0, 10, 10), new DocumentShape(4, 0, 0, 10, 10)]);
+
+        RichTextDocument result = source.DeleteTableRow(table, 0);
+
+        Assert.Equal(["Before", "Spanning", "Keep this", "After"], result.Paragraphs.Select(paragraph => paragraph.Text));
+        DocumentTable remaining = Assert.Single(result.Tables);
+        Assert.True(remaining.ValidateParagraphInvariants(out string? error), error);
+        TableCell promoted = Assert.Single(remaining.Rows).Cells[0];
+        Assert.Equal(1, promoted.ParagraphIndex);
+        Assert.Equal(1, promoted.RowSpan);
+        Assert.Same(note, promoted.Note);
+        Assert.Equal([1, 3], result.Shapes.Select(shape => shape.ParagraphIndex));
     }
 
     [Fact]

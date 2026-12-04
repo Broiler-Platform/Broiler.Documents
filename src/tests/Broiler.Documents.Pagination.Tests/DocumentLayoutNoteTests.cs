@@ -81,6 +81,31 @@ public sealed class DocumentLayoutNoteTests
     }
 
     [Fact]
+    public void A_Carried_Footnote_Uses_The_New_Page_Origin_Without_Losing_Lines()
+    {
+        var first = new PageGeometry(160, 100, 10, 10, 10, 10);
+        var next = new PageGeometry(220, 100, 45, 10, 10, 10);
+        var sequence = new PageStyleSequence([
+            new PageStyle(first, RunningContent.Empty),
+            new PageStyle(next, RunningContent.Empty),
+        ], 1);
+        var note = new DocumentNote(NoteKind.Footnote, Enumerable.Range(1, 8)
+            .Select(i => RichTextParagraph.Plain("note " + i)).ToArray());
+        var document = RichTextDocument.FromParagraphs([Citing("body", note)])
+            .WithPageGeometry(first)
+            .WithSections([new DocumentSection(0, 1, 1, 0, first, pageStyles: sequence)]);
+
+        LayoutResult result = Layout(document, new DocumentPageBox(160, 100, 10, 10, 10, 10));
+
+        var firstLines = result.Pages[0].Lines.Where(line => line.SourceNote == note).ToArray();
+        var laterLines = result.Pages.Skip(1).SelectMany(page => page.Lines).Where(line => line.SourceNote == note).ToArray();
+        Assert.NotEmpty(firstLines);
+        Assert.NotEmpty(laterLines);
+        Assert.Equal(Enumerable.Range(0, 8), firstLines.Concat(laterLines).Select(line => line.NoteParagraphIndex));
+        Assert.All(laterLines, line => Assert.Equal(45, line.Pieces[0].X, precision: 3));
+    }
+
+    [Fact]
     public void The_Citation_Is_Raised_And_Smaller_Than_Its_Text()
     {
         RichTextDocument document = RichTextDocument.FromParagraphs([Citing("Body", Footnote("n"))]);
@@ -178,6 +203,30 @@ public sealed class DocumentLayoutNoteTests
 
         Assert.Equal(["Bodyi", "More body", "iAt the end."], page.Lines.Select(TextOf));
         Assert.True(page.Lines[2].Top > page.Lines[1].Top + page.Lines[1].Height);
+    }
+
+    [Theory]
+    [InlineData(false, NoteKind.Endnote)]
+    [InlineData(true, NoteKind.Endnote)]
+    [InlineData(true, NoteKind.Footnote)]
+    public void Trailing_Notes_Follow_Visible_Citations(bool continuous, NoteKind kind)
+    {
+        var hidden = new DocumentNote(kind, [RichTextParagraph.Plain("Hidden note content")]);
+        var hiddenInline = new DocumentNote(kind, [RichTextParagraph.Plain("Hidden inline note content")]);
+        var shared = new DocumentNote(kind, [RichTextParagraph.Plain("Shared note content")]);
+        RichTextParagraph visible = Citing("Visible", shared);
+        visible = visible.InsertText(visible.Length, DocumentNote.PlaceholderText,
+            InlineStyle.Default with { Note = hiddenInline, Hidden = true });
+        var document = RichTextDocument.FromParagraphs([Citing("Hidden", hidden), Citing("Also hidden", shared), visible])
+            .WithSections([new DocumentSection(0, 2, 1, 0, hidden: true)]);
+
+        var page = Assert.Single(Layout(document, new DocumentPageBox(612, 792, 72, 72, 72, 72, continuous: continuous)).Pages);
+        string[] lines = [.. page.Lines.Select(TextOf)];
+
+        Assert.DoesNotContain(lines, text => text.Contains("Hidden note content", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines, text => text.Contains("Hidden inline note content", StringComparison.Ordinal));
+        Assert.Single(lines, text => text.Contains("Shared note content", StringComparison.Ordinal));
+        Assert.Equal(kind == NoteKind.Endnote ? "Visiblei" : "Visible1", lines[0]);
     }
 
     [Fact]

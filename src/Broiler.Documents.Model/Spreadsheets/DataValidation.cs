@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 
 namespace Broiler.Documents.Model.Spreadsheets;
 
@@ -60,4 +61,11 @@ public sealed record DataValidation(
     bool ShowErrorMessage = true,
     string? ErrorTitle = null,
     string? ErrorMessage = null,
-    DataValidationErrorStyle ErrorStyle = DataValidationErrorStyle.Stop);
+    DataValidationErrorStyle ErrorStyle = DataValidationErrorStyle.Stop)
+{
+    public IReadOnlyList<CellRangeAddress> Ranges
+    {
+        get;
+        init => field = ImmutableArray.CreateRange(value);
+    } = ImmutableArray.CreateRange(Ranges);
+}

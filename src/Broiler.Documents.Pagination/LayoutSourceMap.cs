@@ -71,7 +71,9 @@ internal sealed class LayoutSourceMap(IDocumentTextMeasurer? measurer, LayoutSou
     internal IReadOnlyList<LayoutSourceCluster> Measure(LayoutPiece piece)
     {
         if (spans.Length == 0) return [];
-        double extent = Math.Max(0, piece.Width + ExtraSpace(piece.Text.AsSpan()));
+        double extraSpace = piece.SourceExtraSpace;
+        double extent = Math.Max(0, piece.Width +
+            (extraSpace == 0 ? 0 : CountSpaces(piece.Text.AsSpan()) * extraSpace));
         // A joiner on its own can join emoji and does not change their direction.
         if (ComplexTextShaper.RequiresShaping(piece.Text.Replace("\u200D", "", StringComparison.Ordinal)) ||
             piece.Text.Any(IsDirectionalControl))
@@ -101,12 +103,20 @@ internal sealed class LayoutSourceMap(IDocumentTextMeasurer? measurer, LayoutSou
         var clusters = new LayoutSourceCluster[spans.Length];
         double full = Advance(piece.Text);
         double start = 0;
+        int scanned = 0;
+        int spaces = 0;
         for (int i = 0; i < spans.Length; i++)
         {
             Span span = spans[i];
+            if (extraSpace != 0 && full > 0)
+            {
+                spaces += CountSpaces(piece.Text.AsSpan(scanned, span.DisplayEnd - scanned));
+                scanned = span.DisplayEnd;
+            }
+
             double end = i == spans.Length - 1 ? extent
                 : full > 0 ? Math.Clamp(Advance(piece.Text[..span.DisplayEnd]) / full * piece.Width +
-                    ExtraSpace(piece.Text.AsSpan(0, span.DisplayEnd)), start, extent)
+                    spaces * extraSpace, start, extent)
                 : start;
             clusters[i] = new LayoutSourceCluster(span.Source, span.Length, start, end);
             start = end;
@@ -116,13 +126,12 @@ internal sealed class LayoutSourceMap(IDocumentTextMeasurer? measurer, LayoutSou
         double Advance(string text) => measurer?.MeasureAdvance(text, piece.Font) ?? BTextMeasurer.MeasureAdvance(text, piece.Font);
         static bool IsDirectionalControl(char c) => c is '\u061C' or '\u200E' or '\u200F' or
             >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069';
-        double ExtraSpace(ReadOnlySpan<char> text)
+        static int CountSpaces(ReadOnlySpan<char> text)
         {
-            if (piece.SourceExtraSpace == 0) return 0;
-            int spaces = 0;
+            int count = 0;
             foreach (char c in text)
-                if (c == ' ') spaces++;
-            return spaces * piece.SourceExtraSpace;
+                if (c == ' ') count++;
+            return count;
         }
     }
 }

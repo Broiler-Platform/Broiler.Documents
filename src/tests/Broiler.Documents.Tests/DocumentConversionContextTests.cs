@@ -53,6 +53,24 @@ public sealed class DocumentConversionContextTests
     }
 
     [Fact]
+    public void A_Byte_Gate_Preserves_Binding_And_Permission_Diagnostics()
+    {
+        var builder = new DocumentConversionContextBuilder(DocumentResourcePolicy.AllowOwnDocuments);
+        BImageResource approved = Pixels(2, 2, 20);
+        DocumentResourceEntry entry = builder.Admit(Request(approved));
+        DocumentConversionContext context = builder.Build();
+        var replacement = new InlineImage(Pixels(2, 2, 30)).WithResourceId(entry.Id);
+
+        Assert.False(DocumentResourceGate.TryTakeEncodedBytes(replacement, context,
+            DocumentResourceOperations.None, out _, out _, out string? mismatch));
+        Assert.Contains("not the one that was approved", mismatch);
+
+        Assert.False(DocumentResourceGate.TryTakeEncodedBytes(new InlineImage(approved).WithResourceId(entry.Id), context,
+            DocumentResourceOperations.None, out _, out _, out string? forbidden));
+        Assert.Contains("is not permitted", forbidden);
+    }
+
+    [Fact]
     public void An_Id_From_Another_Conversion_Matches_Nothing()
     {
         // What makes "authorization never transfers automatically" a property of
@@ -77,9 +95,6 @@ public sealed class DocumentConversionContextTests
     [Fact]
     public void The_Same_Payload_Is_Admitted_Once()
     {
-        // Asking a policy twice about identical bytes invites two answers inside
-        // one document, and a picture permitted in one place and denied in
-        // another is not something a reader can reason about.
         var builder = new DocumentConversionContextBuilder(DocumentResourcePolicy.AllowOwnDocuments);
 
         DocumentResourceEntry first = builder.Admit(Request(Pixels(5, 5)));
@@ -87,6 +102,53 @@ public sealed class DocumentConversionContextTests
 
         Assert.Equal(first.Id, second.Id);
         Assert.Single(builder.Build().Entries);
+    }
+
+    [Fact]
+    public void Admission_Reuses_Only_An_Identical_Request_Context()
+    {
+        BImageResource picture = Pixels(2, 2);
+        var policy = new RecordingPolicy();
+        var builder = new DocumentConversionContextBuilder(policy);
+        var request = new DocumentResourceRequest(picture, DocumentResourceProvenance.ReadFromSource,
+            DocumentResourceDisposition.Embedded, "figure", "ODT");
+        DocumentResourceEntry first = builder.Admit(request);
+
+        Assert.Same(first, builder.Admit(new DocumentResourceRequest(Pixels(2, 2),
+            request.Provenance, request.Disposition, request.Name, request.SourceFormat)));
+        Assert.NotEqual(first.Id, builder.Admit(new DocumentResourceRequest(picture,
+            request.Provenance, request.Disposition, "chart", request.SourceFormat)).Id);
+        Assert.NotEqual(first.Id, builder.Admit(new DocumentResourceRequest(picture,
+            request.Provenance, request.Disposition, request.Name, "DOCX")).Id);
+        Assert.NotEqual(first.Id, builder.Admit(new DocumentResourceRequest(picture,
+            DocumentResourceProvenance.CallerSupplied, request.Disposition, request.Name, request.SourceFormat)).Id);
+        Assert.NotEqual(first.Id, builder.Admit(new DocumentResourceRequest(picture,
+            request.Provenance, DocumentResourceDisposition.Linked, request.Name, request.SourceFormat)).Id);
+        Assert.Equal(5, policy.Calls);
+    }
+
+    [Fact]
+    public void Rekey_Consults_The_Policy_Without_Replacing_An_Existing_Admission()
+    {
+        var policy = new RecordingPolicy();
+        var builder = new DocumentConversionContextBuilder(policy);
+        DocumentResourceRequest request = Request(Pixels(2, 2));
+        DocumentResourceEntry original = builder.Admit(request);
+
+        Assert.NotEqual(original.Id, builder.Rekey(request).Id);
+        Assert.Same(original, builder.Admit(request));
+        Assert.Equal(2, policy.Calls);
+    }
+
+    private sealed class RecordingPolicy : DocumentResourcePolicy
+    {
+        public int Calls { get; private set; }
+
+        public override DocumentResourceDecision Decide(DocumentResourceRequest request)
+        {
+            Calls++;
+            return new DocumentResourceDecision(DocumentResourceOperations.SemanticProjection);
+        }
     }
 
     [Fact]
@@ -131,20 +193,22 @@ public sealed class DocumentConversionContextTests
         // An edit is one conversion with two sources of resources. Re-minting
         // would invalidate every image already in the model to admit one.
         var first = new DocumentConversionContextBuilder(DocumentResourcePolicy.AllowOwnDocuments);
-        DocumentResourceEntry original = first.Admit(Request(Pixels(6, 6, 0x11)));
+        DocumentResourceRequest request = Request(Pixels(6, 6, 0x11));
+        DocumentResourceEntry original = first.Admit(request);
         DocumentConversionContext context = first.Build();
 
-        DocumentConversionContextBuilder continued = DocumentConversionContextBuilder.Continuing(
-            context,
-            DocumentResourcePolicy.AllowOwnDocuments);
-        DocumentResourceEntry added = continued.Admit(Request(Pixels(6, 6, 0x22)));
+        var policy = new RecordingPolicy();
+        DocumentConversionContextBuilder continued = DocumentConversionContextBuilder.Continuing(context, policy);
+        DocumentResourceEntry added = continued.Admit(request);
         DocumentConversionContext combined = continued.Build();
 
         Assert.Equal(context.Namespace, combined.Namespace);
         Assert.NotEqual(original.Id, added.Id);
-        Assert.True(combined.TryGetEntry(original.Id, out _));
+        Assert.True(combined.TryGetEntry(original.Id, out DocumentResourceEntry? retained));
+        Assert.Same(original, retained);
         Assert.True(combined.TryGetEntry(added.Id, out _));
         Assert.Equal(2, combined.Entries.Count);
+        Assert.Equal(1, policy.Calls);
     }
 
     [Fact]
@@ -194,6 +258,21 @@ public sealed class DocumentConversionContextTests
         Assert.True(half.TryGetDisplaySize(out double halfWidth, out double halfHeight));
         Assert.Equal(36, halfWidth, 3);
         Assert.Equal(18, halfHeight, 3);
+    }
+
+    [Fact]
+    public void An_Image_Resolves_Only_Positive_Finite_Inferred_Extents()
+    {
+        var image = new InlineImage(Pixels(4, 2));
+        double given = double.MaxValue;
+        Assert.True(image.WithSize(given, null).TryGetDisplaySize(out double width, out double height));
+        Assert.Equal(given, width);
+        Assert.Equal(given / 2, height);
+
+        Assert.False(image.WithSize(null, given).TryGetDisplaySize(out width, out height));
+        Assert.Equal(0, width);
+        Assert.Equal(0, height);
+        Assert.False(image.WithSize(double.Epsilon, null).TryGetDisplaySize(out _, out _));
     }
 
     [Fact]

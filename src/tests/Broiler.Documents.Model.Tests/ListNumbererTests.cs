@@ -15,6 +15,43 @@ public sealed class ListNumbererTests
         Assert.Equal(label, ListNumberer.Format(number, format));
 
     [Fact]
+    public void Repeated_Labels_Fall_Back_To_Decimal_After_The_Marker_Limit()
+    {
+        Assert.Equal(1024, ListNumberer.Format(26 * 1024, ListNumberFormat.LowerLetter).Length);
+        Assert.Equal("26625", ListNumberer.Format(26 * 1024 + 1, ListNumberFormat.LowerLetter));
+        Assert.Equal("50000", ListNumberer.Format(50000, ListNumberFormat.CyrillicUpperRussianRepeated));
+
+        var definition = new ListDefinition([new ListLevel { Template = "%1.%1", Format = ListNumberFormat.UpperLetter, Start = 15600 }]);
+        Assert.Equal("15600", new ListNumberer().Advance(new ListReference(definition, 0), out _));
+    }
+
+    [Fact]
+    public void An_Explicit_List_Counter_Does_Not_Wrap()
+    {
+        var definition = new ListDefinition([new ListLevel { Template = "%1", Start = int.MaxValue }]);
+        var numberer = new ListNumberer();
+        var list = new ListReference(definition, 0);
+
+        Assert.Equal("2147483647", numberer.Advance(list, out int first));
+        Assert.Equal("2147483647", numberer.Advance(list, out int second));
+        Assert.Equal(int.MaxValue, first);
+        Assert.Equal(first, second);
+    }
+
+    [Fact]
+    public void A_Sparse_Legacy_Indent_Keeps_Its_Marker_Style_And_Resets_On_Ascent()
+    {
+        var deeplyIndented = ParagraphStyle.Default with { ListKind = ListKind.Numbered, IndentLevel = 10001 };
+        var parent = deeplyIndented with { IndentLevel = 1 };
+        var numberer = new ListNumberer();
+
+        Assert.Equal("a.", numberer.Advance(deeplyIndented));
+        Assert.Equal("b.", numberer.Snapshot().Advance(deeplyIndented));
+        Assert.Equal("1.", numberer.Advance(parent));
+        Assert.Equal("a.", numberer.Advance(deeplyIndented));
+    }
+
+    [Fact]
     public void A_Shared_Restart_Resets_The_Family_And_Its_Unused_Level_Starts()
     {
         var definition = new ListDefinition([new ListLevel { Template = "%1" }, new ListLevel { Template = "%1.%2" }]);
@@ -28,6 +65,18 @@ public sealed class ListNumbererTests
         Assert.Equal("7.6", numberer.Advance(At(definition, 1)));
         Assert.Equal("8", numberer.ForNestedFlow().Advance(At(definition, 0)));
         Assert.Equal("9", numberer.Advance(At(restart, 0)));
+    }
+
+    [Fact]
+    public void Shared_List_Defaults_Expose_Read_Only_Levels()
+    {
+        ListDefinition definition = ListDefinition.PlainBullets;
+        var levels = Assert.IsAssignableFrom<IList<ListLevel>>(definition.Levels);
+        ListLevel original = definition.LevelAt(0);
+
+        Assert.Throws<NotSupportedException>(() => levels[0] = ListLevel.DecimalAt(0));
+        Assert.Same(original, definition.LevelAt(0));
+        Assert.Same(definition, definition.WithSharedCounterRestart(definition).CounterGroup);
     }
 
     private static readonly ListDefinition Outline = new(

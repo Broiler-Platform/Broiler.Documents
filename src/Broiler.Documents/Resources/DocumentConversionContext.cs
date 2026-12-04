@@ -145,7 +145,8 @@ public sealed class DocumentConversionContext
     public bool IsAllowed(DocumentResourceId id, DocumentResourceOperations operations, BImageResource payload)
     {
         ArgumentNullException.ThrowIfNull(payload);
-        return IsAllowed(id, operations, DocumentResourceBinding.ForImage(payload));
+        return TryGetEntry(id, out DocumentResourceEntry? entry) && entry!.Allows(operations) &&
+            entry.Binding.Equals(DocumentResourceBinding.ForImage(payload));
     }
 
     /// <summary>
@@ -161,15 +162,17 @@ public sealed class DocumentConversionContext
     public bool IsAllowed(DocumentResourceId id, DocumentResourceOperations operations, DocumentFontResource font)
     {
         ArgumentNullException.ThrowIfNull(font);
-        return IsAllowed(id, operations, DocumentResourceBinding.ForFont(font));
+        return TryGetEntry(id, out DocumentResourceEntry? entry) && entry!.Allows(operations) &&
+            entry.Binding.Equals(DocumentResourceBinding.ForFont(font));
     }
 
-    private bool IsAllowed(DocumentResourceId id, DocumentResourceOperations operations, DocumentResourceBinding binding)
+    internal string? GetImageDenial(DocumentResourceId id, DocumentResourceOperations operations, BImageResource payload)
     {
-        if (!TryGetEntry(id, out DocumentResourceEntry? entry) || !entry!.Allows(operations))
-            return false;
+        if (!TryGetEntry(id, out DocumentResourceEntry? entry))
+            return ExplainMissingEntry(id);
 
-        return entry.Binding.Equals(binding);
+        return ExplainBindingMismatch(entry!, DocumentResourceBinding.ForImage(payload)) ??
+            (entry!.Allows(operations) ? null : ExplainMissingOperations(entry, operations));
     }
 
     /// <summary>
@@ -179,31 +182,31 @@ public sealed class DocumentConversionContext
     public string ExplainDenial(DocumentResourceId id, DocumentResourceOperations operations, BImageResource payload)
     {
         ArgumentNullException.ThrowIfNull(payload);
-        return ExplainDenial(id, operations, DocumentResourceBinding.ForImage(payload));
+        return TryGetEntry(id, out DocumentResourceEntry? entry)
+            ? ExplainBindingMismatch(entry!, DocumentResourceBinding.ForImage(payload)) ?? ExplainMissingOperations(entry!, operations)
+            : ExplainMissingEntry(id);
     }
 
     /// <summary>Explains a font denial, in terms a diagnostic can carry.</summary>
     public string ExplainDenial(DocumentResourceId id, DocumentResourceOperations operations, DocumentFontResource font)
     {
         ArgumentNullException.ThrowIfNull(font);
-        return ExplainDenial(id, operations, DocumentResourceBinding.ForFont(font));
+        return TryGetEntry(id, out DocumentResourceEntry? entry)
+            ? ExplainBindingMismatch(entry!, DocumentResourceBinding.ForFont(font)) ?? ExplainMissingOperations(entry!, operations)
+            : ExplainMissingEntry(id);
     }
 
-    private string ExplainDenial(DocumentResourceId id, DocumentResourceOperations operations, DocumentResourceBinding binding)
+    private string ExplainMissingEntry(DocumentResourceId id) => id.IsNone
+        ? "the resource carries no context id"
+        : string.Create(CultureInfo.InvariantCulture, $"no entry for {id} in conversion context '{Namespace}'");
+
+    private static string? ExplainBindingMismatch(DocumentResourceEntry entry, DocumentResourceBinding binding) =>
+        entry.Binding.Equals(binding) ? null :
+            string.Create(CultureInfo.InvariantCulture, $"the payload for {entry.Id} is not the one that was approved");
+
+    private static string ExplainMissingOperations(DocumentResourceEntry entry, DocumentResourceOperations operations)
     {
-        if (id.IsNone)
-            return "the resource carries no context id";
-        if (!TryGetEntry(id, out DocumentResourceEntry? entry))
-        {
-            return string.Create(
-                CultureInfo.InvariantCulture,
-                $"no entry for {id} in conversion context '{Namespace}'");
-        }
-
-        if (!entry!.Binding.Equals(binding))
-            return string.Create(CultureInfo.InvariantCulture, $"the payload for {id} is not the one that was approved");
-
         DocumentResourceOperations missing = operations & ~entry.Permitted;
-        return string.Create(CultureInfo.InvariantCulture, $"{missing} is not permitted for {id}");
+        return string.Create(CultureInfo.InvariantCulture, $"{missing} is not permitted for {entry.Id}");
     }
 }

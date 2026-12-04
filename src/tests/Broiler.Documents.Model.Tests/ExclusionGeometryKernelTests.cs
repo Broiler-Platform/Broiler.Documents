@@ -247,6 +247,22 @@ public sealed class ExclusionGeometryKernelTests
         Assert.Equal(80, deepest);    // Document step: push below all
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Deepest_Clearance_Is_Independent_Of_Obstacle_Registration_Order(bool reverse)
+    {
+        var top = ExclusionObstacle.Clearance(ExclusionRect.FromLTRB(0, 0, 50, 20));
+        var bottom = ExclusionObstacle.Clearance(ExclusionRect.FromLTRB(0, 20, 50, 40));
+        var engine = new ExclusionBandQueryEngine(reverse ? [bottom, top] : [top, bottom]);
+
+        Assert.Equal(40, engine.DeepestLowerEdge(top: 0, height: 10));
+        engine.Add(ExclusionObstacle.Clearance(ExclusionRect.FromLTRB(0, 40, 50, 60)));
+        Assert.Equal(60, engine.DeepestLowerEdge(top: 0, height: 10));
+        engine.Clear();
+        Assert.Equal(0, engine.DeepestLowerEdge(top: 0, height: 10));
+    }
+
     [Fact]
     public void OutOfColumnObstacles_DoNotConstrainBand()
     {

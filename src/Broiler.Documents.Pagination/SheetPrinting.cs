@@ -96,13 +96,31 @@ internal static class SheetPrinting
     private static List<DocumentTable>? Lay(DocumentTable table, IReadOnlyList<RichTextParagraph> source,
         RichTextParagraph[] target, int[] origins, double pageWidth)
     {
-        if (table.IsFloating || table.Rows.Count == 0 || table.ParagraphEnd > source.Count ||
-            table.Rows.Any(row => row.Cells.Any(cell => cell.Tables.Count > 0 || cell.IsRowSpanContinuation ||
-                cell.ParagraphIndex < table.ParagraphIndex || cell.ParagraphEnd > table.ParagraphEnd)))
+        long tableEnd = (long)table.ParagraphIndex + table.ParagraphCount;
+        if (table.IsFloating || table.Rows.Count == 0 || tableEnd > source.Count)
             return null;
 
-        int columnCount = Math.Max(table.ColumnWidths.Count,
-            table.Rows.SelectMany(row => row.Cells).Select(cell => cell.ColumnIndex + cell.ColumnSpan).DefaultIfEmpty(0).Max());
+        var placed = new bool[table.ParagraphCount];
+        foreach (TableRow row in table.Rows)
+        {
+            foreach (TableCell cell in row.Cells)
+            {
+                if (cell.Tables.Count > 0 || cell.IsRowSpanContinuation ||
+                    cell.ParagraphIndex < table.ParagraphIndex || (long)cell.ParagraphIndex + cell.ParagraphCount > tableEnd)
+                    return null;
+
+                int offset = cell.ParagraphIndex - table.ParagraphIndex;
+                for (int p = 0; p < cell.ParagraphCount; p++)
+                {
+                    if (placed[offset + p])
+                        return null;
+                    placed[offset + p] = true;
+                }
+            }
+        }
+        Array.Clear(placed);
+
+        int columnCount = DocumentLayout.TableColumnCount(table);
         if (columnCount == 0)
             return null;
 
@@ -137,7 +155,6 @@ internal static class SheetPrinting
 
         // Which of the sheet's paragraphs a printed cell takes; the rest (empty
         // cells run over, cells of runs left out) follow at the range's end.
-        var placed = new bool[table.ParagraphCount];
         int cursor = table.ParagraphIndex;
         var result = new List<DocumentTable>(runs.Count);
         foreach ((int first, int end) in runs)
@@ -165,17 +182,20 @@ internal static class SheetPrinting
                     cells.Add(new TableCell(moved, cell.ParagraphCount, cell.ColumnIndex, cell.ColumnSpan, cell.RowSpan,
                         cell.Shading, cell.Borders, cell.IsRowSpanContinuation, null,
                         cell.Padding ?? new TableCellPadding(CellMargin, CellMargin, CellMargin, CellMargin),
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value));
+                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value,
+                        cell.WrapText, cell.Note, cell.Hyperlink));
                 }
 
-                tableRows.Add(new TableRow(cells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight, row.KeepWithNext));
+                tableRows.Add(new TableRow(cells, row.IsHeader, row.MinHeight, row.CanSplit, row.ExactHeight,
+                    row.KeepWithNext, row.IsHidden, row.OutlineLevel, row.IsCollapsed));
             }
 
             result.Add(new DocumentTable(runStart, cursor - runStart, tableRows,
                 [.. Enumerable.Range(first, end - first).Select(Width)], CellMargin,
                 keepWithNext: table.KeepWithNext, alignment: table.Alignment, leftIndent: table.LeftIndent,
-                pageBreakBefore: result.Count > 0 || table.PageBreakBefore, name: table.Name,
-                spacingBefore: table.SpacingBefore, spacingAfter: table.SpacingAfter));
+                pageBreakBefore: result.Count > 0 || table.PageBreakBefore,
+                columnBreakBefore: result.Count == 0 && table.ColumnBreakBefore, keepTogether: table.KeepTogether,
+                name: table.Name, spacingBefore: table.SpacingBefore, spacingAfter: table.SpacingAfter));
         }
 
         if (result.Count == 0)
@@ -195,8 +215,8 @@ internal static class SheetPrinting
         DocumentTable last = result[^1];
         result[^1] = new DocumentTable(last.ParagraphIndex, table.ParagraphEnd - last.ParagraphIndex, last.Rows,
             last.ColumnWidths, last.CellPadding, keepWithNext: last.KeepWithNext, alignment: last.Alignment,
-            leftIndent: last.LeftIndent, pageBreakBefore: last.PageBreakBefore, name: last.Name,
-            spacingBefore: last.SpacingBefore, spacingAfter: last.SpacingAfter);
+            leftIndent: last.LeftIndent, pageBreakBefore: last.PageBreakBefore, columnBreakBefore: last.ColumnBreakBefore,
+            keepTogether: last.KeepTogether, name: last.Name, spacingBefore: last.SpacingBefore, spacingAfter: last.SpacingAfter);
         return result;
     }
 
@@ -290,7 +310,7 @@ internal static class SheetPrinting
     /// in one row, and paints no fill that would follow it.
     /// </summary>
     private static bool RunsOn(TableCell cell, IReadOnlyList<RichTextParagraph> source) =>
-        cell.RowSpan == 1 && (cell.Shading.IsEmpty || cell.Shading.A == 0) && HasText(cell, source);
+        !cell.WrapText && cell.RowSpan == 1 && (cell.Shading.IsEmpty || cell.Shading.A == 0) && HasText(cell, source);
 
     private static TextAlignment Alignment(TableCell cell, IReadOnlyList<RichTextParagraph> source) =>
         source[cell.ParagraphIndex].Style.Alignment;
@@ -316,5 +336,5 @@ internal static class SheetPrinting
             ? cell
             : new TableCell(cell.ParagraphIndex, cell.ParagraphCount, column, span, cell.RowSpan, cell.Shading,
                 cell.Borders, cell.IsRowSpanContinuation, cell.Tables, cell.Padding, cell.VerticalAlignment, cell.Formula,
-                cell.NumberFormat, cell.Value);
+                cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink);
 }

@@ -46,6 +46,23 @@ public sealed class LineMetricsTests
     }
 
     [Fact]
+    public void Wrapped_Parts_Of_An_Oversized_Italic_Word_Keep_Synthetic_Oblique()
+    {
+        const string text = "oversizeditalicword";
+        var paragraph = RichTextParagraph.Create(text, InlineStyle.Default with { Italic = true });
+        var document = RichTextDocument.FromParagraphs([paragraph]);
+        using var images = new ImageStore();
+        var result = new DocumentLayout(new LayoutSettings { ItalicFaceAvailable = _ => false }, images)
+            .Layout(document, new DocumentPageBox(65, 200, 10, 10, 10, 10));
+        var lines = Assert.Single(result.Pages).Lines;
+
+        Assert.True(lines.Count > 1);
+        var pieces = lines.SelectMany(line => line.Pieces).ToArray();
+        Assert.Equal(text, string.Concat(pieces.Select(piece => piece.Text)));
+        Assert.All(pieces, piece => Assert.True(piece.Oblique));
+    }
+
+    [Fact]
     public void Separate_Layouts_Keep_Their_Own_Metrics()
     {
         using var images = new ImageStore();

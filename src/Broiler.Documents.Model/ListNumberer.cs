@@ -38,6 +38,7 @@ namespace Broiler.Documents.Model;
 public sealed class ListNumberer
 {
     private const string Bullets = "•◦▪";
+    private const int MaxLabelCharacters = 1024;
 
     private sealed class CounterState(ListDefinition starts)
     {
@@ -46,7 +47,7 @@ public sealed class ListNumberer
     }
     private readonly Dictionary<ListDefinition, CounterState> _counters;
     private readonly HashSet<ListDefinition> _started;
-    private readonly List<int> _legacy = [];
+    private readonly SortedList<int, int> _legacy = [];
 
     public ListNumberer()
         : this(new Dictionary<ListDefinition, CounterState>(ReferenceEqualityComparer.Instance), new(ReferenceEqualityComparer.Instance))
@@ -77,7 +78,8 @@ public sealed class ListNumberer
             counters.Add(entry.Key, state);
         }
         var copy = new ListNumberer(counters, new HashSet<ListDefinition>(_started, ReferenceEqualityComparer.Instance));
-        copy._legacy.AddRange(_legacy);
+        foreach (var entry in _legacy)
+            copy._legacy.Add(entry.Key, entry.Value);
         return copy;
     }
 
@@ -107,7 +109,7 @@ public sealed class ListNumberer
 
         int level = Math.Clamp(list.Level, 0, ListDefinition.MaxLevels - 1);
         ListLevel style = definition.LevelAt(level);
-        counters[level] = list.RestartAt ?? (counters[level] is int value ? value + 1 : state.Starts.LevelAt(level).Start);
+        counters[level] = list.RestartAt ?? (counters[level] is int value ? Increment(value) : state.Starts.LevelAt(level).Start);
 
         // A level above this one that has had no item yet is taken to have had
         // its first, so the next item there is its second.
@@ -130,9 +132,15 @@ public sealed class ListNumberer
     {
         ListLevel style = definition.LevelAt(level);
         if (style.Format == ListNumberFormat.Bullet)
-            return string.IsNullOrWhiteSpace(style.Template) ? null : style.Template;
+            return string.IsNullOrWhiteSpace(style.Template) ? null
+                : style.Template.Length > MaxLabelCharacters ? Bullets[0].ToString() : style.Template;
 
         string template = style.Template;
+        string? DecimalFallback() => style.Format == ListNumberFormat.None ? null
+            : (counters[level] ?? starts.LevelAt(level).Start).ToString(CultureInfo.InvariantCulture);
+
+        if (template.Length > MaxLabelCharacters)
+            return DecimalFallback();
 
         // A level that writes no number of its own keeps only the text before
         // the first "%" of its label and after the last, which is the first and
@@ -175,11 +183,16 @@ public sealed class ListNumberer
                 ListNumberFormat format = style.Legal && !IsArabic(levelStyle.Format) && levelStyle.Format != ListNumberFormat.Bullet
                     ? ListNumberFormat.Decimal
                     : levelStyle.Format;
-                label.Append(Format(number, format));
+                string expansion = Format(number, format);
+                if (expansion.Length > MaxLabelCharacters - label.Length)
+                    return DecimalFallback();
+                label.Append(expansion);
                 i++;
                 continue;
             }
 
+            if (label.Length == MaxLabelCharacters)
+                return DecimalFallback();
             label.Append(c);
         }
 
@@ -218,10 +231,9 @@ public sealed class ListNumberer
         }
 
         Truncate(level);
-        while (_legacy.Count <= level)
-            _legacy.Add(0);
-
-        _legacy[level]++;
+        _legacy.TryGetValue(level, out int current);
+        int ordinal = Increment(current);
+        _legacy[level] = ordinal;
         ListNumberFormat format = (depth % 3) switch
         {
             0 => ListNumberFormat.Decimal,
@@ -231,17 +243,20 @@ public sealed class ListNumberer
 
         // The legacy letters count on past z as a spreadsheet's columns do,
         // which is what this numbering always drew.
-        string number = format == ListNumberFormat.LowerLetter ? Alphabetic(_legacy[level]) : Format(_legacy[level], format);
+        string number = format == ListNumberFormat.LowerLetter ? Alphabetic(ordinal) : Format(ordinal, format);
         return number + ".";
     }
 
     private void Truncate(int level)
     {
-        if (_legacy.Count > level + 1)
-            _legacy.RemoveRange(level + 1, _legacy.Count - level - 1);
+        while (_legacy.Count > 0 && _legacy.Keys[^1] > level)
+            _legacy.RemoveAt(_legacy.Count - 1);
     }
 
+    private static int Increment(int value) => value < int.MaxValue ? value + 1 : value;
+
     /// <summary>One number written in <paramref name="format"/>.</summary>
+    /// <remarks>Repeated-letter labels longer than 1024 characters are displayed as decimal digits.</remarks>
     public static string Format(int value, ListNumberFormat format) => format switch
     {
         ListNumberFormat.None or ListNumberFormat.Bullet => string.Empty,
@@ -378,8 +393,11 @@ public sealed class ListNumberer
         if (value <= 0)
             return value.ToString(CultureInfo.InvariantCulture);
 
+        int repeat = (value - 1) / smalls.Length;
+        if (repeat >= MaxLabelCharacters)
+            return value.ToString(CultureInfo.InvariantCulture);
         int index = (value - 1) % smalls.Length;
-        return firsts[index] + new string(smalls[index], (value - 1) / smalls.Length);
+        return firsts[index] + new string(smalls[index], repeat);
     }
 
     /// <summary>
@@ -545,7 +563,9 @@ public sealed class ListNumberer
             return value.ToString(CultureInfo.InvariantCulture);
 
         int repeat = ((value - 1) / 26) + 1;
-        return new string((char)(first + ((value - 1) % 26)), repeat);
+        return repeat <= MaxLabelCharacters
+            ? new string((char)(first + ((value - 1) % 26)), repeat)
+            : value.ToString(CultureInfo.InvariantCulture);
     }
 
     private static string Alphabetic(int value, string alphabet = "abcdefghijklmnopqrstuvwxyz")

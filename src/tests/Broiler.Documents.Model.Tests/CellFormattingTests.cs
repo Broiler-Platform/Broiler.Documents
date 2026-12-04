@@ -197,6 +197,41 @@ public class CellFormattingTests
     }
 
     [Fact]
+    public void CellNumberFormatter_TextSectionPreservesValueAndDecodesOnlyPattern()
+    {
+        const string text = "North, \"West\" _*\\@";
+        const string pattern = "0;0;0;\"Contact @ \"@\\@@";
+
+        Assert.Equal($"Contact @ {text}@{text}", CellNumberFormatter.Format(text, pattern).Text);
+        Assert.Equal($"Label {text}", CellNumberFormatter.Format(text, "0;0;0;\"Label \"").Text);
+    }
+
+    [Theory]
+    [InlineData(1e20, "0", "100000000000000000000")]
+    [InlineData(-1e20, "#,##0.00", "-100,000,000,000,000,000,000.00")]
+    [InlineData(0.125, "0.000000000000000000", "0.125000000000000000")]
+    [InlineData(0.125, "0.##################", "0.125")]
+    public void CellNumberFormatter_Preserves_Large_Magnitudes_And_Handles_High_Precision(
+        double value, string pattern, string expected)
+    {
+        Assert.Equal(expected, CellNumberFormatter.Format(value, pattern, CultureInfo.InvariantCulture).Text);
+    }
+
+    [Theory]
+    [InlineData(1.5, "[h]", "36")]
+    [InlineData(0.125, "[HH]:mm", "03:00")]
+    [InlineData(0.125, "[h]:mm", "3:00")]
+    [InlineData(1.5, "[MM]:ss", "2160:00")]
+    [InlineData(1.5, "[S]", "129600")]
+    [InlineData(0, "[ss]", "00")]
+    public void CellNumberFormatter_Recognizes_Standalone_And_Padded_Elapsed_Units(
+        double value, string pattern, string expected)
+    {
+        var formatted = CellNumberFormatter.Format(value, pattern, CultureInfo.InvariantCulture);
+        Assert.Equal(expected, formatted.Text);
+    }
+
+    [Fact]
     public void CellNumberFormatter_ConditionalSections_SelectsCorrectFormat()
     {
         var cult = CultureInfo.InvariantCulture;

@@ -88,7 +88,7 @@ public sealed class DocumentPaginator
         var images = new ImageStore();
         try
         {
-            LayoutResult layout = new DocumentLayout(settings, images).Layout(document, box);
+            LayoutResult layout = new DocumentLayout(settings, images, cancellationToken).Layout(document, box);
             cancellationToken.ThrowIfCancellationRequested();
             return new PaginatedDocument(layout, new DocumentPagePainter(settings, images), images);
         }

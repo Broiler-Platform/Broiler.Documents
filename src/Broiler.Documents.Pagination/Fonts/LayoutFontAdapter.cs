@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Globalization;
 using Broiler.Documents.Model.Fonts;
 using Broiler.Graphics.Text;
 
@@ -120,38 +121,31 @@ public sealed class LayoutEnvironmentFontAdapter
     /// <summary>Measures how many characters fit into <paramref name="maxWidthPx"/> in CSS pixels.</summary>
     public void MeasureText(ILayoutFont font, string text, double maxWidthPx, out int charFit, out double charFitWidth)
     {
-        if (string.IsNullOrEmpty(text) || maxWidthPx <= 0)
-        {
-            charFit = 0;
-            charFitWidth = 0;
+        charFit = 0;
+        charFitWidth = 0;
+        if (string.IsNullOrEmpty(text) || !(maxWidthPx > 0))
             return;
-        }
 
-        if (font is LayoutFontAdapter adapter)
+        ResolvedFontFace? face = (font as LayoutFontAdapter)?.Face;
+        double fallbackWidth = FontMetricConversions.PointsToPixels(font.Size * 0.556);
+
+        while (charFit < text.Length)
         {
-            double currentWidth = 0;
-            int count = 0;
+            int length = StringInfo.GetNextTextElementLength(text.AsSpan(charFit));
+            double width;
+            if (face is null)
+                width = length * fallbackWidth;
+            else if (length == 1 && !char.IsSurrogate(text[charFit]))
+                width = face.GetAdvancePixels(text[charFit], font.Size);
+            else
+                width = face.GetAdvancePixels(text.Substring(charFit, length), font.Size);
 
-            for (int i = 0; i < text.Length; i++)
-            {
-                double charWidth = adapter.Face.GetAdvancePixels(text[i], font.Size);
-                if (currentWidth + charWidth > maxWidthPx && count > 0)
-                    break;
+            if (charFitWidth + width > maxWidthPx && (charFit > 0 || face is null))
+                break;
 
-                currentWidth += charWidth;
-                count++;
-            }
-
-            charFit = count;
-            charFitWidth = currentWidth;
-            return;
+            charFit += length;
+            charFitWidth += width;
         }
-
-        // Generic fallback
-        double singleCharWidth = FontMetricConversions.PointsToPixels(font.Size * 0.556);
-        int fit = singleCharWidth > 0 ? (int)(maxWidthPx / singleCharWidth) : text.Length;
-        charFit = Math.Clamp(fit, 0, text.Length);
-        charFitWidth = charFit * singleCharWidth;
     }
 
     /// <summary>Returns the whitespace width in CSS pixels.</summary>

@@ -140,27 +140,47 @@ public sealed class TextWrapExclusions
         double left, double top, double width, double height,
         double marginLeft, double marginTop, double marginRight, double marginBottom)
     {
+        var fallback = new ExclusionRect(left - marginLeft, top - marginTop,
+            left + width + marginRight, top + height + marginBottom);
+        var edges = new List<PolygonEdge>(polygon.Count);
+        for (int k = 0; k < polygon.Count; k++)
+        {
+            var (ax, ay) = polygon[k];
+            if (!double.IsFinite(ax) || !double.IsFinite(ay))
+                return [fallback];
+
+            var (bx, by) = polygon[(k + 1) % polygon.Count];
+            if (ay != by)
+                edges.Add(new PolygonEdge(ax, ay, bx, by));
+        }
+        edges.Sort(static (a, b) => a.Low.CompareTo(b.Low));
+
         double[] levels = [.. polygon.Select(point => point.Y).Distinct().Order()];
+        var active = new List<PolygonEdge>();
         var bands = new List<ExclusionRect>();
+        int next = 0;
         for (int i = 0; i + 1 < levels.Length; i++)
         {
             double from = levels[i], to = levels[i + 1];
+            while (next < edges.Count && edges[next].Low < to)
+                active.Add(edges[next++]);
+
             double min = double.MaxValue, max = double.MinValue;
-            for (int k = 0; k < polygon.Count; k++)
+            for (int k = active.Count - 1; k >= 0; k--)
             {
-                var (ax, ay) = polygon[k];
-                var (bx, by) = polygon[(k + 1) % polygon.Count];
-                if (ay == by)
-                    continue;
-                double low = Math.Max(Math.Min(ay, by), from), high = Math.Min(Math.Max(ay, by), to);
-                if (high <= low)
-                    continue;
-                foreach (double y in (double[])[low, high])
+                PolygonEdge edge = active[k];
+                if (edge.High <= from)
                 {
-                    double x = ax + ((bx - ax) * (y - ay) / (by - ay));
-                    min = Math.Min(min, x);
-                    max = Math.Max(max, x);
+                    active[k] = active[^1];
+                    active.RemoveAt(active.Count - 1);
+                    continue;
                 }
+
+                // Both band boundaries lie on this edge because every vertex
+                // height is a band boundary.
+                double a = edge.XAt(from), b = edge.XAt(to);
+                min = Math.Min(min, Math.Min(a, b));
+                max = Math.Max(max, Math.Max(a, b));
             }
 
             if (max <= min)
@@ -172,7 +192,14 @@ public sealed class TextWrapExclusions
                 top + (to * height) + (i + 2 == levels.Length ? marginBottom : 0)));
         }
 
-        return bands.Count > 0 ? bands : [new ExclusionRect(left - marginLeft, top - marginTop, left + width + marginRight, top + height + marginBottom)];
+        return bands.Count > 0 ? bands : [fallback];
+    }
+
+    private readonly record struct PolygonEdge(double AX, double AY, double BX, double BY)
+    {
+        public double Low => Math.Min(AY, BY);
+        public double High => Math.Max(AY, BY);
+        public double XAt(double y) => AX + ((BX - AX) * (y - AY) / (BY - AY));
     }
 
     /// <summary>

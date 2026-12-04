@@ -197,6 +197,35 @@ public sealed class SharedLayoutDrawingPriority5Tests
     }
 
     [Fact]
+    public void Restores_Of_Suppressed_Layers_Leave_The_Retained_Layers_In_Place()
+    {
+        const int clips = DisplayListInventory.MaxClipDepth;
+        const int transforms = DisplayListInventory.MaxTransformDepth;
+        var diagnostics = new DrawingDiagnosticSink();
+        BridgedDisplayItem[] items = [
+            .. Enumerable.Repeat(new BridgedClip(0, 0, 100, 100), clips),
+            .. Enumerable.Repeat(new BridgedTransform(1, 0, 0, 1, 0, 0), transforms),
+            new BridgedClip(10, 10, 50, 50),
+            new BridgedTransform(1, 0, 0, 1, 20, 20),
+            new BridgedRestoreTransform(),
+            new BridgedRestoreClip(),
+            new BridgedFillRect(0, 0, 10, 10, Red),
+            .. Enumerable.Repeat(new BridgedRestoreTransform(), transforms),
+            .. Enumerable.Repeat(new BridgedRestoreClip(), clips),
+        ];
+
+        var page = DisplayListBridge.Replay(new BSize(500, 500), items, diagnostics);
+
+        Assert.All(page.Commands.Take(clips), command => Assert.IsType<BRenderCommand.PushClip>(command));
+        Assert.All(page.Commands.Skip(clips).Take(transforms),
+            command => Assert.IsType<BRenderCommand.PushTransform>(command));
+        Assert.IsType<BRenderCommand.FillRect>(page.Commands[clips + transforms]);
+        Assert.Equal(2 * (clips + transforms) + 1, page.Commands.Count);
+        Assert.Equal(["CLIP_DEPTH_EXCEEDED", "TRANSFORM_DEPTH_EXCEEDED"],
+            diagnostics.Diagnostics.Select(diagnostic => diagnostic.Code));
+    }
+
+    [Fact]
     public void DisplayListBridge_Diagnoses_UnsupportedEffectsSafely()
     {
         var pageSize = new BSize(500, 500);

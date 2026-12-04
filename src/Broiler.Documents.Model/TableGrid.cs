@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Broiler.Documents.Model.Tables;
 using Broiler.Graphics.Color;
 
 namespace Broiler.Documents.Model;
@@ -75,7 +76,7 @@ public sealed class TableGridSlot
 /// </summary>
 public sealed class TableGrid
 {
-    private const int MaxFlatCacheSize = 250_000;
+    private const int MaxFlatCacheSize = TableTopologyLimits.MaxFlatCacheSlots;
 
     internal readonly record struct TableCellEntry(int Row, int Column, TableCell Cell);
 
@@ -142,6 +143,9 @@ public sealed class TableGrid
             .OrderBy(slot => slot.Row)
             .ThenBy(slot => slot.Column)
             .ToList();
+
+    internal IEnumerable<TableGridSlot> RootSlots() =>
+        _sparseSlots.Values.Where(slot => slot.IsRoot).OrderBy(slot => slot.Row).ThenBy(slot => slot.Column);
 
     /// <summary>Indexed access to the cell covering (row, column).</summary>
     public TableCell? this[int row, int column] => GetCellAt(row, column);
@@ -419,69 +423,87 @@ public sealed class TableGrid
         if (rowCount <= 0 || columnCount <= 0)
             return Empty(Math.Max(0, rowCount), Math.Max(0, columnCount));
 
-        int endRow = startRow + rowCount;
-        int endColumn = startColumn + columnCount;
+        long endRow = (long)startRow + rowCount;
+        long endColumn = (long)startColumn + columnCount;
+        int fromRow = Math.Max(0, startRow);
+        int fromColumn = Math.Max(0, startColumn);
+        int toRow = (int)Math.Min(_rowCount, endRow);
+        int toColumn = (int)Math.Min(_columnCount, endColumn);
 
         var subEntries = new List<TableCellEntry>();
         var seen = new HashSet<TableCell>(ReferenceEqualityComparer.Instance);
-
-        for (int r = startRow; r < endRow; r++)
+        foreach (TableGridSlot slot in OccupiedWindow(fromRow, fromColumn, toRow, toColumn))
         {
-            for (int c = startColumn; c < endColumn; c++)
-            {
-                TableGridSlot slot = GetSlot(r, c);
-                if (slot.IsEmpty || slot.RootCell is null)
-                    continue;
+            if (slot.RootCell is not TableCell cell || !seen.Add(cell))
+                continue;
 
-                TableCell cell = slot.RootCell;
-                if (!seen.Add(cell))
-                    continue;
+            int r0 = slot.RootRow;
+            int c0 = slot.RootColumn;
+            long r1 = (long)r0 + cell.RowSpan;
+            long c1 = (long)c0 + cell.ColumnSpan;
 
-                int r0 = slot.RootRow;
-                int c0 = slot.RootColumn;
-                int r1 = r0 + cell.RowSpan;
-                int c1 = c0 + cell.ColumnSpan;
+            int subR0 = Math.Max(startRow, r0);
+            long subR1 = Math.Min(endRow, r1);
+            int subC0 = Math.Max(startColumn, c0);
+            long subC1 = Math.Min(endColumn, c1);
 
-                int subR0 = Math.Max(startRow, r0);
-                int subR1 = Math.Min(endRow, r1);
-                int subC0 = Math.Max(startColumn, c0);
-                int subC1 = Math.Min(endColumn, c1);
+            int newRow = subR0 - startRow;
+            int newCol = subC0 - startColumn;
+            int newRowSpan = (int)(subR1 - subR0);
+            int newColSpan = (int)(subC1 - subC0);
 
-                if (subR1 <= subR0 || subC1 <= subC0)
-                    continue;
+            TableBorder left = c0 >= startColumn ? cell.Borders.Left : TableBorder.None;
+            TableBorder top = r0 >= startRow ? cell.Borders.Top : TableBorder.None;
+            TableBorder right = c1 <= endColumn ? cell.Borders.Right : TableBorder.None;
+            TableBorder bottom = r1 <= endRow ? cell.Borders.Bottom : TableBorder.None;
 
-                int newRow = subR0 - startRow;
-                int newCol = subC0 - startColumn;
-                int newRowSpan = subR1 - subR0;
-                int newColSpan = subC1 - subC0;
-
-                TableBorder left = c0 >= startColumn ? cell.Borders.Left : TableBorder.None;
-                TableBorder top = r0 >= startRow ? cell.Borders.Top : TableBorder.None;
-                TableBorder right = c1 <= endColumn ? cell.Borders.Right : TableBorder.None;
-                TableBorder bottom = r1 <= endRow ? cell.Borders.Bottom : TableBorder.None;
-
-                var subCell = new TableCell(
-                    cell.ParagraphIndex,
-                    cell.ParagraphCount,
-                    newCol,
-                    newColSpan,
-                    newRowSpan,
-                    cell.Shading,
-                    new CellBorders(left, top, right, bottom, cell.Borders.DiagonalDown, cell.Borders.DiagonalUp),
-                    isRowSpanContinuation: false,
-                    tables: cell.Tables,
-                    padding: cell.Padding,
-                    verticalAlignment: cell.VerticalAlignment);
-
-                subEntries.Add(new TableCellEntry(newRow, newCol, subCell));
-            }
+            TableCell subCell = CopyCell(cell, newCol, newColSpan, newRowSpan,
+                new CellBorders(left, top, right, bottom, cell.Borders.DiagonalDown, cell.Borders.DiagonalUp),
+                isRowSpanContinuation: false);
+            subEntries.Add(new TableCellEntry(newRow, newCol, subCell));
         }
-
         var subWidths = _columnWidths.Count > 0
             ? _columnWidths.Skip(startColumn).Take(columnCount).ToList()
             : null;
 
         return Build(rowCount, columnCount, subWidths, subEntries);
+    }
+
+    private IEnumerable<TableGridSlot> OccupiedWindow(int fromRow, int fromColumn, int toRow, int toColumn)
+    {
+        if (fromRow >= toRow || fromColumn >= toColumn)
+            yield break;
+
+        long windowSize = (long)(toRow - fromRow) * (toColumn - fromColumn);
+        if (windowSize <= _sparseSlots.Count)
+        {
+            for (int row = fromRow; row < toRow; row++)
+            {
+                for (int column = fromColumn; column < toColumn; column++)
+                {
+                    if (_sparseSlots.TryGetValue(Key(row, column), out TableGridSlot? slot))
+                        yield return slot;
+                }
+            }
+
+            yield break;
+        }
+
+        // Preserve the first visible slot in row-major order, including for
+        // overlap cases where a declared root is hidden by a different cell.
+        var firstSlots = new Dictionary<TableCell, TableGridSlot>(ReferenceEqualityComparer.Instance);
+        foreach (TableGridSlot slot in _sparseSlots.Values)
+        {
+            if (slot.Row < fromRow || slot.Row >= toRow || slot.Column < fromColumn || slot.Column >= toColumn ||
+                slot.RootCell is not TableCell cell)
+                continue;
+
+            if (!firstSlots.TryGetValue(cell, out TableGridSlot? first) || Key(slot.Row, slot.Column) < Key(first.Row, first.Column))
+                firstSlots[cell] = slot;
+        }
+
+        foreach (TableGridSlot slot in firstSlots.Values.OrderBy(slot => Key(slot.Row, slot.Column)))
+            yield return slot;
     }
 
     /// <summary>
@@ -505,18 +527,7 @@ public sealed class TableGrid
                 ? new TableCellPadding(p.Top, p.Left, p.Bottom, p.Right)
                 : null;
 
-            var newCell = new TableCell(
-                c.ParagraphIndex,
-                c.ParagraphCount,
-                columnIndex: entry.Row,
-                columnSpan: c.RowSpan,
-                rowSpan: c.ColumnSpan,
-                c.Shading,
-                borders,
-                isRowSpanContinuation: false,
-                tables: c.Tables,
-                padding: padding,
-                verticalAlignment: c.VerticalAlignment);
+            TableCell newCell = CopyCell(c, entry.Row, c.RowSpan, c.ColumnSpan, borders, padding, isRowSpanContinuation: false);
 
             transposedEntries.Add(new TableCellEntry(entry.Column, entry.Row, newCell));
         }
@@ -547,18 +558,7 @@ public sealed class TableGrid
                 ? new TableCellPadding(p.Right, p.Top, p.Left, p.Bottom)
                 : null;
 
-            var newCell = new TableCell(
-                c.ParagraphIndex,
-                c.ParagraphCount,
-                columnIndex: newCol,
-                columnSpan: c.ColumnSpan,
-                rowSpan: c.RowSpan,
-                c.Shading,
-                borders,
-                isRowSpanContinuation: false,
-                tables: c.Tables,
-                padding: padding,
-                verticalAlignment: c.VerticalAlignment);
+            TableCell newCell = CopyCell(c, newCol, borders: borders, padding: padding, isRowSpanContinuation: false);
 
             flippedEntries.Add(new TableCellEntry(entry.Row, newCol, newCell));
         }
@@ -590,18 +590,7 @@ public sealed class TableGrid
                 ? new TableCellPadding(p.Left, p.Bottom, p.Right, p.Top)
                 : null;
 
-            var newCell = new TableCell(
-                c.ParagraphIndex,
-                c.ParagraphCount,
-                columnIndex: entry.Column,
-                columnSpan: c.ColumnSpan,
-                rowSpan: c.RowSpan,
-                c.Shading,
-                borders,
-                isRowSpanContinuation: false,
-                tables: c.Tables,
-                padding: padding,
-                verticalAlignment: c.VerticalAlignment);
+            TableCell newCell = CopyCell(c, entry.Column, borders: borders, padding: padding, isRowSpanContinuation: false);
 
             flippedEntries.Add(new TableCellEntry(newRow, entry.Column, newCell));
         }
@@ -626,9 +615,7 @@ public sealed class TableGrid
             if (r0 < target && r0 + rs > target)
             {
                 // Expands across the inserted row
-                var updated = new TableCell(
-                    c.ParagraphIndex, c.ParagraphCount, c.ColumnIndex, c.ColumnSpan,
-                    rowSpan: rs + 1, c.Shading, c.Borders, c.IsRowSpanContinuation, c.Tables, c.Padding, c.VerticalAlignment);
+                TableCell updated = CopyCell(c, rowSpan: rs + 1);
                 newEntries.Add(new TableCellEntry(r0, entry.Column, updated));
             }
             else if (r0 >= target)
@@ -667,17 +654,13 @@ public sealed class TableGrid
             }
             else if (r0 < atIndex && r0 + rs > atIndex)
             {
-                var updated = new TableCell(
-                    c.ParagraphIndex, c.ParagraphCount, c.ColumnIndex, c.ColumnSpan,
-                    rowSpan: rs - 1, c.Shading, c.Borders, c.IsRowSpanContinuation, c.Tables, c.Padding, c.VerticalAlignment);
+                TableCell updated = CopyCell(c, rowSpan: rs - 1);
                 newEntries.Add(new TableCellEntry(r0, entry.Column, updated));
             }
             else if (r0 == atIndex && rs > 1)
             {
                 // Starts on deleted row but extends below: shift down to atIndex with reduced span
-                var updated = new TableCell(
-                    c.ParagraphIndex, c.ParagraphCount, c.ColumnIndex, c.ColumnSpan,
-                    rowSpan: rs - 1, c.Shading, c.Borders, c.IsRowSpanContinuation, c.Tables, c.Padding, c.VerticalAlignment);
+                TableCell updated = CopyCell(c, rowSpan: rs - 1);
                 newEntries.Add(new TableCellEntry(atIndex, entry.Column, updated));
             }
             else if (r0 > atIndex)
@@ -709,16 +692,12 @@ public sealed class TableGrid
 
             if (c0 < target && c0 + cs > target)
             {
-                var updated = new TableCell(
-                    c.ParagraphIndex, c.ParagraphCount, c0, columnSpan: cs + 1,
-                    c.RowSpan, c.Shading, c.Borders, c.IsRowSpanContinuation, c.Tables, c.Padding, c.VerticalAlignment);
+                TableCell updated = CopyCell(c, c0, columnSpan: cs + 1);
                 newEntries.Add(new TableCellEntry(entry.Row, c0, updated));
             }
             else if (c0 >= target)
             {
-                var updated = new TableCell(
-                    c.ParagraphIndex, c.ParagraphCount, columnIndex: c0 + 1, c.ColumnSpan,
-                    c.RowSpan, c.Shading, c.Borders, c.IsRowSpanContinuation, c.Tables, c.Padding, c.VerticalAlignment);
+                TableCell updated = CopyCell(c, c0 + 1);
                 newEntries.Add(new TableCellEntry(entry.Row, c0 + 1, updated));
             }
             else
@@ -759,23 +738,17 @@ public sealed class TableGrid
             }
             else if (c0 < atIndex && c0 + cs > atIndex)
             {
-                var updated = new TableCell(
-                    c.ParagraphIndex, c.ParagraphCount, c0, columnSpan: cs - 1,
-                    c.RowSpan, c.Shading, c.Borders, c.IsRowSpanContinuation, c.Tables, c.Padding, c.VerticalAlignment);
+                TableCell updated = CopyCell(c, c0, columnSpan: cs - 1);
                 newEntries.Add(new TableCellEntry(entry.Row, c0, updated));
             }
             else if (c0 == atIndex && cs > 1)
             {
-                var updated = new TableCell(
-                    c.ParagraphIndex, c.ParagraphCount, columnIndex: atIndex, columnSpan: cs - 1,
-                    c.RowSpan, c.Shading, c.Borders, c.IsRowSpanContinuation, c.Tables, c.Padding, c.VerticalAlignment);
+                TableCell updated = CopyCell(c, atIndex, columnSpan: cs - 1);
                 newEntries.Add(new TableCellEntry(entry.Row, atIndex, updated));
             }
             else if (c0 > atIndex)
             {
-                var updated = new TableCell(
-                    c.ParagraphIndex, c.ParagraphCount, columnIndex: c0 - 1, c.ColumnSpan,
-                    c.RowSpan, c.Shading, c.Borders, c.IsRowSpanContinuation, c.Tables, c.Padding, c.VerticalAlignment);
+                TableCell updated = CopyCell(c, c0 - 1);
                 newEntries.Add(new TableCellEntry(entry.Row, c0 - 1, updated));
             }
             else
@@ -814,11 +787,11 @@ public sealed class TableGrid
         bool keepTogether = false)
     {
         var rows = new List<TableRow>(_rowCount);
+        var entriesByRow = _entries.ToLookup(entry => entry.Row);
         int totalParas = 0;
         for (int r = 0; r < _rowCount; r++)
         {
-            var rowCells = _entries
-                .Where(e => e.Row == r)
+            var rowCells = entriesByRow[r]
                 .OrderBy(e => e.Column)
                 .Select(e => e.Cell)
                 .ToList();
@@ -859,7 +832,7 @@ public sealed class TableGrid
         {
             TableRow row = table.Rows[r];
             foreach (TableCell cell in row.Cells)
-                columnCount = Math.Max(columnCount, cell.ColumnIndex + cell.ColumnSpan);
+                columnCount = Math.Max(columnCount, GridEnd(cell.ColumnIndex, cell.ColumnSpan));
         }
 
         var entries = new List<TableCellEntry>();
@@ -909,8 +882,10 @@ public sealed class TableGrid
         var entries = new List<TableCellEntry>();
         foreach (var (r, c, cell) in cells)
         {
-            rows = Math.Max(rows, r + cell.RowSpan);
-            cols = Math.Max(cols, c + cell.ColumnSpan);
+            if (r < 0 || c < 0)
+                throw new ArgumentOutOfRangeException(nameof(cells), "Cell coordinates must be nonnegative.");
+            rows = Math.Max(rows, GridEnd(r, cell.RowSpan));
+            cols = Math.Max(cols, GridEnd(c, cell.ColumnSpan));
             entries.Add(new TableCellEntry(r, c, cell));
         }
 
@@ -923,6 +898,22 @@ public sealed class TableGrid
 
     private static TableGrid Build(int rowCount, int columnCount, IReadOnlyList<double>? columnWidths, List<TableCellEntry> entries)
     {
+        if (rowCount < 0 || columnCount < 0)
+            throw new InvalidOperationException("The table dimensions exceed the supported grid coordinates.");
+
+        long remaining = TableTopologyLimits.MaxSlots;
+        foreach (TableCellEntry entry in entries)
+        {
+            if (entry.Row < 0 || entry.Column < 0)
+                throw new InvalidOperationException("The table contains a cell outside the supported grid coordinates.");
+
+            long rows = Math.Max(0, EndWithin(entry.Row, entry.Cell.RowSpan, rowCount) - entry.Row);
+            long columns = Math.Max(0, EndWithin(entry.Column, entry.Cell.ColumnSpan, columnCount) - entry.Column);
+            remaining -= rows * columns;
+            if (remaining < 0)
+                throw new InvalidOperationException("The table exceeds the supported number of covered grid positions.");
+        }
+
         var widths = columnWidths is not null && columnWidths.Count > 0 ? [.. columnWidths] : Array.Empty<double>();
         var sparseSlots = new Dictionary<long, TableGridSlot>(entries.Count);
         var cellRanges = new Dictionary<TableCell, TableCellRange>(ReferenceEqualityComparer.Instance);
@@ -939,9 +930,11 @@ public sealed class TableGrid
             cellRanges[cell] = new TableCellRange(r0, c0, rs, cs);
             distinctCells.Add(cell);
 
-            for (int r = r0; r < r0 + rs && r < rowCount; r++)
+            int rowEnd = EndWithin(r0, rs, rowCount);
+            int columnEnd = EndWithin(c0, cs, columnCount);
+            for (int r = r0; r < rowEnd; r++)
             {
-                for (int c = c0; c < c0 + cs && c < columnCount; c++)
+                for (int c = c0; c < columnEnd; c++)
                 {
                     long key = Key(r, c);
                     if (!sparseSlots.ContainsKey(key))
@@ -968,6 +961,24 @@ public sealed class TableGrid
         }
 
         return new TableGrid(rowCount, columnCount, widths, sparseSlots, flatCache, entries, cellRanges, distinctCells);
+    }
+
+    private static TableCell CopyCell(TableCell cell, int? column = null, int? columnSpan = null, int? rowSpan = null,
+        CellBorders? borders = null, TableCellPadding? padding = null, bool? isRowSpanContinuation = null) =>
+        new(cell.ParagraphIndex, cell.ParagraphCount, column ?? cell.ColumnIndex, columnSpan ?? cell.ColumnSpan,
+            rowSpan ?? cell.RowSpan, cell.Shading, borders ?? cell.Borders, isRowSpanContinuation ?? cell.IsRowSpanContinuation,
+            cell.Tables, padding ?? cell.Padding, cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value,
+            cell.WrapText, cell.Note, cell.Hyperlink);
+
+    private static int EndWithin(int start, int span, int bound) =>
+        (int)Math.Min(bound, (long)start + span);
+
+    private static int GridEnd(int start, int span)
+    {
+        long end = (long)start + span;
+        if (end > int.MaxValue)
+            throw new InvalidOperationException("The cell range exceeds the supported grid coordinates.");
+        return (int)end;
     }
 
     private static long Key(int row, int column) => ((long)row << 32) | (uint)column;

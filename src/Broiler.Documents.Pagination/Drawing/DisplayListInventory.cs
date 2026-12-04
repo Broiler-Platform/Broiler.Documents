@@ -82,11 +82,11 @@ public static class DisplayListInventory
         new(
             "DrawBorderItem",
             DisplayCommandSupport.Decomposed,
-            "Decomposed into 4 FillRect / StrokeRect / FillTriangle",
+            "Up to four BRenderCommand.FillRect side bands",
             "Bounds scaled to points; edge widths scaled proportionally",
             "Subject to active clip",
             "Subject to active transform",
-            "Mitered corner triangles or rounded rects where radii are specified",
+            "Rectangular corners. Corner radii are ignored",
             "Preserves individual side colors and widths"),
 
         new(
@@ -266,7 +266,7 @@ public static class DisplayListInventory
             "Points list scaled to typographical points",
             "Subject to active clip",
             "Subject to active transform",
-            "Triangulated from first vertex (fan decomposition)",
+            "Fan from the first vertex. Concave outlines can fill outside the polygon",
             "Stroke drawn as edge lines if stroke width > 0"),
 
         new(

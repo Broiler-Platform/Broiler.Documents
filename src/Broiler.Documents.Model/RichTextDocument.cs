@@ -40,19 +40,21 @@ public sealed partial class RichTextDocument
         if (paragraphs is null || paragraphs.Count == 0)
         {
             _paragraphs = [RichTextParagraph.Empty];
-            return;
+        }
+        else
+        {
+            _paragraphs = new RichTextParagraph[paragraphs.Count];
+            for (int i = 0; i < paragraphs.Count; i++)
+                _paragraphs[i] = paragraphs[i] ?? RichTextParagraph.Empty;
         }
 
-        var array = new RichTextParagraph[paragraphs.Count];
-        for (int i = 0; i < paragraphs.Count; i++)
-            array[i] = paragraphs[i] ?? RichTextParagraph.Empty;
-        _paragraphs = array;
+        Paragraphs = Array.AsReadOnly(_paragraphs);
     }
 
     /// <summary>A document with a single empty paragraph.</summary>
     public static RichTextDocument Empty { get; } = new([RichTextParagraph.Empty]);
 
-    public IReadOnlyList<RichTextParagraph> Paragraphs => _paragraphs;
+    public IReadOnlyList<RichTextParagraph> Paragraphs { get; }
 
     /// <summary>
     /// The headers and footers that repeat on the page rather than flowing with
@@ -369,9 +371,10 @@ public sealed partial class RichTextDocument
         {
             head.InsertText(head.Length, lines[0], inherited),
         };
-        ParagraphStyle continuation = ContinuedParagraphStyle(target.Style);
+        ParagraphStyle continuation = ContinuedParagraphStyle(tail.Style);
+        ParagraphStyle insertedStyle = continuation with { SoftPageMarkerOffsets = default };
         for (int i = 1; i < lines.Length - 1; i++)
-            replacement.Add(RichTextParagraph.Create(lines[i], inherited, continuation).WithMarkStyle(target.MarkStyle));
+            replacement.Add(RichTextParagraph.Create(lines[i], inherited, insertedStyle).WithMarkStyle(target.MarkStyle));
         replacement.Add(tail.WithParagraphStyle(continuation).InsertText(0, lines[^1], inherited));
 
         RichTextDocument document = ReplaceRange(at.ParagraphIndex, 1, replacement);
@@ -393,7 +396,7 @@ public sealed partial class RichTextDocument
 
     public RichTextEditResult MergeParagraphs(int firstParagraphIndex)
     {
-        if (firstParagraphIndex < 0 || firstParagraphIndex + 1 >= _paragraphs.Length)
+        if (firstParagraphIndex < 0 || firstParagraphIndex >= _paragraphs.Length - 1)
         {
             int safe = Math.Clamp(firstParagraphIndex, 0, _paragraphs.Length - 1);
             return new RichTextEditResult(this, new RichTextPosition(safe, _paragraphs[safe].Length));
@@ -639,6 +642,13 @@ public sealed partial class RichTextDocument
     /// <summary>This document with <paramref name="paragraph"/> in place of the one at <paramref name="index"/>.</summary>
     internal RichTextDocument ReplaceParagraph(int index, RichTextParagraph paragraph) => WithParagraph(index, paragraph);
 
+    internal RichTextDocument MapBodyParagraphs(Func<RichTextParagraph, RichTextParagraph> map)
+    {
+        var paragraphs = MapItems(Paragraphs, map);
+        return ReferenceEquals(paragraphs, Paragraphs) ? this : new RichTextDocument(paragraphs, RunningContent, Shapes,
+            PageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+    }
+
     /// <summary>
     /// This document without <paramref name="count"/> whole paragraphs from
     /// <paramref name="index"/>, its tables and sections moved to follow. A
@@ -704,6 +714,52 @@ public sealed partial class RichTextDocument
             anchor = Math.Clamp(anchor, 0, Math.Max(0, paragraphCount - 1));
             return anchor == shape.ParagraphIndex ? shape : shape.WithParagraphIndex(anchor);
         })];
+    }
+
+    private int[]? TableShapeDestinations(DocumentTable table)
+    {
+        if (!Shapes.Any(shape => !shape.IsPageAnchored))
+            return null;
+
+        var destinations = new int[table.ParagraphCount];
+        Array.Fill(destinations, -1);
+        return destinations;
+    }
+
+    private static void RememberTableParagraph(DocumentTable table, int[]? destinations, int source, int destination)
+    {
+        int offset = source - table.ParagraphIndex;
+        if (destinations is not null && (uint)offset < (uint)destinations.Length)
+            destinations[offset] = destination;
+    }
+
+    private IReadOnlyList<DocumentShape> RemapTableShapes(DocumentTable table, int[]? destinations, int paragraphCount)
+    {
+        if (destinations is null)
+            return Shapes;
+
+        int delta = paragraphCount - _paragraphs.Length;
+        int nextSurvivor = table.ParagraphEnd + delta;
+        for (int i = destinations.Length - 1; i >= 0; i--)
+        {
+            if (destinations[i] < 0)
+                destinations[i] = nextSurvivor;
+            else
+                nextSurvivor = destinations[i];
+        }
+
+        var shapes = new List<DocumentShape>(Shapes.Count);
+        foreach (DocumentShape shape in Shapes)
+        {
+            int anchor = shape.ParagraphIndex;
+            if (!shape.IsPageAnchored && anchor >= table.ParagraphIndex)
+            {
+                anchor = anchor < table.ParagraphEnd ? destinations[anchor - table.ParagraphIndex] : anchor + delta;
+                anchor = Math.Min(anchor, Math.Max(0, paragraphCount - 1));
+            }
+            shapes.Add(anchor == shape.ParagraphIndex ? shape : shape.WithParagraphIndex(anchor));
+        }
+        return shapes;
     }
 
     /// <summary>This document's tables, moved for an edit at <paramref name="at"/>.</summary>
@@ -834,7 +890,16 @@ public sealed partial class RichTextDocument
                 newSections.Add(relocated);
         }
 
-        return new RichTextDocument(newParas, RunningContent, Shapes, PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        var shapes = new List<DocumentShape>(Shapes.Count);
+        foreach (DocumentShape shape in Shapes)
+        {
+            int anchor = shape.ParagraphIndex;
+            if (!shape.IsPageAnchored && anchor < _paragraphs.Length)
+                (anchor, _) = DocumentTable.RelocateRange(anchor, 1, sourceStart, sourceCount, destinationIndex);
+            shapes.Add(anchor == shape.ParagraphIndex ? shape : shape.WithParagraphIndex(anchor));
+        }
+
+        return new RichTextDocument(newParas, RunningContent, shapes, PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
     }
 
     /// <summary>
@@ -904,7 +969,8 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return new RichTextDocument(newParas, RunningContent, Shapes, PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return new RichTextDocument(newParas, RunningContent, ShiftShapes(insertAt, 0, totalInserted, newParas.Count),
+            PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
     }
 
     /// <summary>
@@ -918,74 +984,85 @@ public sealed partial class RichTextDocument
         if (tableIndex < 0 || atIndex < 0 || atIndex >= table.Rows.Count)
             return this;
 
-        TableRow deletingRow = table.Rows[atIndex];
-        int removeStart = int.MaxValue;
-        int removeEnd = -1;
-        foreach (TableCell cell in deletingRow.Cells)
+        int start = table.ParagraphIndex;
+        if (start > _paragraphs.Length - table.ParagraphCount)
+            return this;
+
+        var paragraphSources = new List<int>();
+        DocumentTable? updatedTable = table.DeleteRow(atIndex, paragraphSources);
+        var destinations = new int[table.ParagraphCount];
+        Array.Fill(destinations, -1);
+
+        int remaining = paragraphSources.Count;
+        var paragraphs = new List<RichTextParagraph>(_paragraphs.Length - table.ParagraphCount + remaining);
+        paragraphs.AddRange(_paragraphs.AsSpan(0, start));
+        foreach (int source in paragraphSources)
         {
-            if (!cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
+            int offset = source - start;
+            if ((uint)offset >= (uint)destinations.Length || destinations[offset] >= 0)
+                return this;
+            destinations[offset] = paragraphs.Count;
+            paragraphs.Add(_paragraphs[source]);
+        }
+        paragraphs.AddRange(_paragraphs.AsSpan(table.ParagraphEnd));
+
+        // Removing old paragraphs preserves each section's range. A promoted
+        // cell can reorder survivors within a section, but must keep its section.
+        if (Sections.Count > 0)
+        {
+            int kept = 0;
+            for (int i = 0; i < destinations.Length; i++)
             {
-                removeStart = Math.Min(removeStart, cell.ParagraphIndex);
-                removeEnd = Math.Max(removeEnd, cell.ParagraphEnd);
+                if (destinations[i] < 0)
+                    continue;
+                int original = start + i;
+                int placed = paragraphSources[kept++];
+                if (placed != original &&
+                    !ReferenceEquals(DocumentSection.Containing(Sections, original), DocumentSection.Containing(Sections, placed)))
+                {
+                    return this;
+                }
             }
         }
 
-        int totalRemoved = removeEnd > removeStart ? removeEnd - removeStart : 0;
-        DocumentTable? updatedTable = table.DeleteRow(atIndex);
-
-        var newParas = new List<RichTextParagraph>(Math.Max(1, _paragraphs.Length - totalRemoved));
-        if (totalRemoved > 0)
+        var sections = new List<DocumentSection>(Sections);
+        for (int i = destinations.Length - 1; i >= 0; i--)
         {
-            for (int i = 0; i < removeStart; i++)
-                newParas.Add(_paragraphs[i]);
-            for (int i = removeStart + totalRemoved; i < _paragraphs.Length; i++)
-                newParas.Add(_paragraphs[i]);
-        }
-        else
-        {
-            newParas.AddRange(_paragraphs);
+            if (destinations[i] >= 0)
+                continue;
+
+            int end = i + 1;
+            while (i >= 0 && destinations[i] < 0)
+                i--;
+            int first = i + 1;
+            for (int j = sections.Count - 1; j >= 0; j--)
+            {
+                if (sections[j].Shifted(start + first, end - first, 0) is DocumentSection section)
+                    sections[j] = section;
+                else
+                    sections.RemoveAt(j);
+            }
+            i++;
         }
 
-        if (newParas.Count == 0)
-            newParas.Add(RichTextParagraph.Empty);
-
-        var newTables = new List<DocumentTable>(Tables.Count);
+        int totalRemoved = table.ParagraphCount - remaining;
+        var tables = new List<DocumentTable>(Tables.Count);
         for (int i = 0; i < Tables.Count; i++)
         {
             if (i == tableIndex)
             {
                 if (updatedTable is not null)
-                    newTables.Add(updatedTable);
+                    tables.Add(updatedTable);
             }
             else
             {
-                if (totalRemoved > 0 && Tables[i].ParagraphIndex >= removeStart)
-                {
-                    if (Tables[i].Shifted(removeStart, totalRemoved, 0) is DocumentTable shifted)
-                        newTables.Add(shifted);
-                }
-                else
-                {
-                    newTables.Add(Tables[i]);
-                }
+                tables.Add(Tables[i].ParagraphIndex >= table.ParagraphEnd ? Tables[i].ShiftedBy(-totalRemoved) : Tables[i]);
             }
         }
 
-        var newSections = new List<DocumentSection>(Sections.Count);
-        foreach (DocumentSection section in Sections)
-        {
-            if (totalRemoved > 0 && section.ParagraphIndex >= removeStart)
-            {
-                if (section.Shifted(removeStart, totalRemoved, 0) is DocumentSection shifted)
-                    newSections.Add(shifted);
-            }
-            else
-            {
-                newSections.Add(section);
-            }
-        }
-
-        return new RichTextDocument(newParas, RunningContent, Shapes, PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return new RichTextDocument(paragraphs, RunningContent, RemapTableShapes(table, destinations, paragraphs.Count),
+            PageGeometry, tables, StyleDefaults,
+            sections, PageBackground, NoteNumbering, ShowsRevisions);
     }
 
     /// <summary>
@@ -1004,9 +1081,10 @@ public sealed partial class RichTextDocument
         if (tableIndex < 0)
             return this;
 
-        DocumentTable updatedTable = table.InsertColumn(atIndex, width, paragraphsPerCell);
+        DocumentTable updatedTable = table.InsertColumn(atIndex, width, paragraphsPerCell, out int target);
         int totalInserted = updatedTable.ParagraphCount - table.ParagraphCount;
 
+        int[]? destinations = TableShapeDestinations(table);
         var newParas = new List<RichTextParagraph>(_paragraphs.Length + totalInserted);
         for (int i = 0; i < table.ParagraphIndex; i++)
             newParas.Add(_paragraphs[i]);
@@ -1019,20 +1097,18 @@ public sealed partial class RichTextDocument
                 if (cell.IsRowSpanContinuation)
                     continue;
 
-                TableCell? originalCell = r < table.Rows.Count
-                    ? table.Rows[r].Cells.FirstOrDefault(c => c.ColumnIndex == cell.ColumnIndex && !c.IsRowSpanContinuation)
-                    : null;
-
-                if (cell.ColumnIndex == atIndex && originalCell is null)
+                // A span that absorbs the inserted column keeps its starting
+                // column to the left of target. A root starting at target is new.
+                if (cell.ColumnIndex == target)
                 {
                     for (int p = 0; p < cell.ParagraphCount; p++)
-                        newParas.Add(paragraphFactory?.Invoke(r, atIndex) ?? RichTextParagraph.Empty);
+                        newParas.Add(paragraphFactory?.Invoke(r, target) ?? RichTextParagraph.Empty);
                 }
                 else
                 {
                     TableCell? sourceCell = r < table.Rows.Count
                         ? table.Rows[r].Cells.FirstOrDefault(c =>
-                            (c.ColumnIndex == (cell.ColumnIndex > atIndex ? cell.ColumnIndex - 1 : cell.ColumnIndex)))
+                            c.ColumnIndex == (cell.ColumnIndex > target ? cell.ColumnIndex - 1 : cell.ColumnIndex))
                         : null;
 
                     if (sourceCell is not null && !sourceCell.IsRowSpanContinuation)
@@ -1040,6 +1116,7 @@ public sealed partial class RichTextDocument
                         for (int p = 0; p < sourceCell.ParagraphCount; p++)
                         {
                             int srcIdx = sourceCell.ParagraphIndex + p;
+                            RememberTableParagraph(table, destinations, srcIdx, newParas.Count);
                             newParas.Add(srcIdx < _paragraphs.Length ? _paragraphs[srcIdx] : RichTextParagraph.Empty);
                         }
                     }
@@ -1090,7 +1167,7 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return new RichTextDocument(newParas, RunningContent, Shapes, PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return new RichTextDocument(newParas, RunningContent, RemapTableShapes(table, destinations, newParas.Count), PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
     }
 
     /// <summary>
@@ -1105,11 +1182,14 @@ public sealed partial class RichTextDocument
             return this;
 
         DocumentTable? updatedTable = table.DeleteColumn(atIndex);
+        if (ReferenceEquals(updatedTable, table))
+            return this;
         if (updatedTable is null)
-            return DeleteTableRow(table, 0);
+            return ReplaceRange(table.ParagraphIndex, table.ParagraphCount, []);
 
         int totalRemoved = table.ParagraphCount - updatedTable.ParagraphCount;
 
+        int[]? destinations = TableShapeDestinations(table);
         var newParas = new List<RichTextParagraph>(Math.Max(1, _paragraphs.Length - totalRemoved));
         for (int i = 0; i < table.ParagraphIndex; i++)
             newParas.Add(_paragraphs[i]);
@@ -1122,16 +1202,19 @@ public sealed partial class RichTextDocument
                 if (cell.IsRowSpanContinuation)
                     continue;
 
-                TableCell? sourceCell = r < table.Rows.Count
-                    ? table.Rows[r].Cells.FirstOrDefault(c =>
-                        (c.ColumnIndex == (cell.ColumnIndex >= atIndex ? cell.ColumnIndex + 1 : cell.ColumnIndex)))
+                IReadOnlyList<TableCell> originalCells = table.Rows[r].Cells;
+                TableCell? sourceCell = cell.ColumnIndex == atIndex
+                    ? originalCells.FirstOrDefault(c => c.ColumnIndex == atIndex && c.ColumnSpan > 1)
                     : null;
+                int sourceColumn = cell.ColumnIndex >= atIndex ? cell.ColumnIndex + 1 : cell.ColumnIndex;
+                sourceCell ??= originalCells.FirstOrDefault(c => c.ColumnIndex == sourceColumn);
 
                 if (sourceCell is not null && !sourceCell.IsRowSpanContinuation)
                 {
                     for (int p = 0; p < sourceCell.ParagraphCount; p++)
                     {
                         int srcIdx = sourceCell.ParagraphIndex + p;
+                        RememberTableParagraph(table, destinations, srcIdx, newParas.Count);
                         newParas.Add(srcIdx < _paragraphs.Length ? _paragraphs[srcIdx] : RichTextParagraph.Empty);
                     }
                 }
@@ -1184,7 +1267,7 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return new RichTextDocument(newParas, RunningContent, Shapes, PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return new RichTextDocument(newParas, RunningContent, RemapTableShapes(table, destinations, newParas.Count), PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
     }
 
     /// <summary>
@@ -1197,11 +1280,49 @@ public sealed partial class RichTextDocument
         if (tableIndex < 0)
             return this;
 
-        DocumentTable updatedTable = table.MergeCells(startRow, startColumn, rowSpan, columnSpan);
+        var paragraphSources = new List<int>();
+        DocumentTable updatedTable = table.MergeCells(startRow, startColumn, rowSpan, columnSpan, paragraphSources);
+        if (ReferenceEquals(updatedTable, table))
+            return this;
+
+        int start = table.ParagraphIndex;
+        if (paragraphSources.Count != table.ParagraphCount || start > _paragraphs.Length - paragraphSources.Count)
+            return this;
+
+        var destinations = new int[paragraphSources.Count];
+        var paragraphs = (RichTextParagraph[])_paragraphs.Clone();
+        for (int i = 0; i < paragraphSources.Count; i++)
+        {
+            int source = paragraphSources[i];
+            int destination = start + i;
+            int sourceOffset = source - start;
+            if ((uint)sourceOffset >= (uint)destinations.Length || destinations[sourceOffset] != 0)
+                return this;
+
+            // A section covers a contiguous range. Keep a merge from moving
+            // content across a section boundary and changing its properties.
+            if (source != destination && Sections.Count > 0 &&
+                !ReferenceEquals(DocumentSection.Containing(Sections, source), DocumentSection.Containing(Sections, destination)))
+            {
+                return this;
+            }
+
+            destinations[sourceOffset] = destination + 1;
+            paragraphs[destination] = _paragraphs[source];
+        }
+
+        var shapes = new List<DocumentShape>(Shapes.Count);
+        foreach (DocumentShape shape in Shapes)
+        {
+            int sourceOffset = shape.ParagraphIndex - start;
+            shapes.Add(!shape.IsPageAnchored && (uint)sourceOffset < (uint)destinations.Length
+                ? shape.WithParagraphIndex(destinations[sourceOffset] - 1)
+                : shape);
+        }
         var newTables = new List<DocumentTable>(Tables);
         newTables[tableIndex] = updatedTable;
 
-        return new RichTextDocument(_paragraphs, RunningContent, Shapes, PageGeometry, newTables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        return new RichTextDocument(paragraphs, RunningContent, shapes, PageGeometry, newTables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
     }
 
     /// <summary>
@@ -1214,7 +1335,8 @@ public sealed partial class RichTextDocument
         if (tableIndex < 0)
             return this;
 
-        DocumentTable updatedTable = table.SplitCell(row, column, horizontalSplit, verticalSplit, newParagraphsPerSplit);
+        var paragraphSources = new List<int?>();
+        DocumentTable updatedTable = table.SplitCell(row, column, horizontalSplit, verticalSplit, newParagraphsPerSplit, paragraphSources);
         int totalInserted = updatedTable.ParagraphCount - table.ParagraphCount;
 
         if (totalInserted <= 0)
@@ -1224,32 +1346,21 @@ public sealed partial class RichTextDocument
             return new RichTextDocument(_paragraphs, RunningContent, Shapes, PageGeometry, updatedTablesOnly, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
         }
 
+        int[]? destinations = TableShapeDestinations(table);
         var newParas = new List<RichTextParagraph>(_paragraphs.Length + totalInserted);
         for (int i = 0; i < table.ParagraphIndex; i++)
             newParas.Add(_paragraphs[i]);
 
-        for (int r = 0; r < updatedTable.Rows.Count; r++)
+        foreach (int? source in paragraphSources)
         {
-            TableRow tableRow = updatedTable.Rows[r];
-            foreach (TableCell cell in tableRow.Cells)
+            if (source is int index && index < _paragraphs.Length)
             {
-                if (cell.IsRowSpanContinuation)
-                    continue;
-
-                if (cell.ParagraphIndex < table.ParagraphEnd)
-                {
-                    int oldStart = cell.ParagraphIndex;
-                    for (int p = 0; p < cell.ParagraphCount; p++)
-                    {
-                        int src = oldStart + p;
-                        newParas.Add(src < _paragraphs.Length ? _paragraphs[src] : RichTextParagraph.Empty);
-                    }
-                }
-                else
-                {
-                    for (int p = 0; p < cell.ParagraphCount; p++)
-                        newParas.Add(RichTextParagraph.Empty);
-                }
+                RememberTableParagraph(table, destinations, index, newParas.Count);
+                newParas.Add(_paragraphs[index]);
+            }
+            else
+            {
+                newParas.Add(RichTextParagraph.Empty);
             }
         }
 
@@ -1291,7 +1402,7 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return new RichTextDocument(newParas, RunningContent, Shapes, PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return new RichTextDocument(newParas, RunningContent, RemapTableShapes(table, destinations, newParas.Count), PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
     }
 
     /// <summary>
@@ -1305,7 +1416,7 @@ public sealed partial class RichTextDocument
         ArgumentNullException.ThrowIfNull(table);
         int tableIndex = IndexOfTable(table);
         var result = TableFormulaEngine.Evaluate(table, this);
-        var currentDoc = this;
+        RichTextParagraph[]? paragraphs = null;
 
         var updatedRows = new List<TableRow>(table.Rows.Count);
         for (int r = 0; r < table.Rows.Count; r++)
@@ -1320,9 +1431,9 @@ public sealed partial class RichTextDocument
 
                 string? formula = cell.Formula;
                 bool textHadFormula = false;
-                if (string.IsNullOrWhiteSpace(formula) && cell.ParagraphCount > 0 && cell.ParagraphIndex < currentDoc.Paragraphs.Count)
+                if (string.IsNullOrWhiteSpace(formula) && cell.ParagraphCount > 0 && cell.ParagraphIndex < _paragraphs.Length)
                 {
-                    string currentText = currentDoc.Paragraphs[cell.ParagraphIndex].Text.TrimStart();
+                    string currentText = (paragraphs ?? _paragraphs)[cell.ParagraphIndex].Text.TrimStart();
                     if (currentText.StartsWith('='))
                     {
                         formula = currentText;
@@ -1338,25 +1449,22 @@ public sealed partial class RichTextDocument
                         : CellNumberFormatter.Format(cellVal, cell.NumberFormat);
                     string formattedText = formattedResult.Text;
 
-                    if (cell.ParagraphCount > 0 && cell.ParagraphIndex < currentDoc.Paragraphs.Count)
+                    if (cell.ParagraphCount > 0 && cell.ParagraphIndex < _paragraphs.Length)
                     {
-                        var p = currentDoc.Paragraphs[cell.ParagraphIndex];
+                        paragraphs ??= (RichTextParagraph[])_paragraphs.Clone();
+                        RichTextParagraph p = paragraphs[cell.ParagraphIndex];
                         var style = p.Runs.Count > 0 ? p.Runs[0].Style : p.MarkStyle;
                         if (formattedResult.Color.HasValue)
                         {
                             style = style with { Foreground = formattedResult.Color.Value };
                         }
-                        var newP = RichTextParagraph.Create(formattedText, style, p.Style);
-                        currentDoc = currentDoc.ReplaceParagraph(cell.ParagraphIndex, newP);
+                        paragraphs[cell.ParagraphIndex] = RichTextParagraph.Create(formattedText, style, p.Style);
 
-                        for (int pi = 1; pi < cell.ParagraphCount; pi++)
+                        int paragraphCount = Math.Min(cell.ParagraphCount, _paragraphs.Length - cell.ParagraphIndex);
+                        for (int pi = 1; pi < paragraphCount; pi++)
                         {
-                            int pIdx = cell.ParagraphIndex + pi;
-                            if (pIdx < currentDoc.Paragraphs.Count)
-                            {
-                                var emptyP = RichTextParagraph.Create(string.Empty, style, currentDoc.Paragraphs[pIdx].Style);
-                                currentDoc = currentDoc.ReplaceParagraph(pIdx, emptyP);
-                            }
+                            int index = cell.ParagraphIndex + pi;
+                            paragraphs[index] = RichTextParagraph.Create(string.Empty, style, paragraphs[index].Style);
                         }
                     }
 
@@ -1369,58 +1477,19 @@ public sealed partial class RichTextDocument
                 updatedCells.Add(cell);
             }
 
-            updatedRows.Add(new TableRow(
-                updatedCells,
-                row.IsHeader,
-                row.MinHeight,
-                row.CanSplit,
-                row.ExactHeight,
-                row.KeepWithNext));
+            updatedRows.Add(row.WithCells(updatedCells));
         }
 
-        var updatedTable = new DocumentTable(
-            table.ParagraphIndex,
-            table.ParagraphCount,
-            updatedRows,
-            table.ColumnWidths,
-            table.CellPadding,
-            table.Position,
-            table.KeepWithNext,
-            table.PreferredWidth,
-            table.WidthPercent,
-            table.Alignment,
-            table.LeftIndent,
-            table.PageBreakBefore,
-            table.ColumnBreakBefore,
-            table.AutoFit,
-            table.KeepTogether,
-            table.Name,
-            table.SpacingBefore,
-            table.SpacingAfter);
+        DocumentTable updatedTable = table.WithStructure(table.ParagraphIndex, table.ParagraphCount, updatedRows, table.ColumnWidths);
 
-        var newTables = new List<DocumentTable>(currentDoc.Tables.Count);
-        if (tableIndex >= 0 && tableIndex < currentDoc.Tables.Count)
-        {
-            for (int i = 0; i < currentDoc.Tables.Count; i++)
-                newTables.Add(i == tableIndex ? updatedTable : currentDoc.Tables[i]);
-        }
+        var newTables = new List<DocumentTable>(Tables);
+        if (tableIndex >= 0)
+            newTables[tableIndex] = updatedTable;
         else
-        {
-            newTables.AddRange(currentDoc.Tables);
             newTables.Add(updatedTable);
-        }
 
-        var finalDoc = new RichTextDocument(
-            [.. currentDoc.Paragraphs],
-            currentDoc.RunningContent,
-            currentDoc.Shapes,
-            currentDoc.PageGeometry,
-            newTables,
-            currentDoc.StyleDefaults,
-            currentDoc.Sections,
-            currentDoc.PageBackground,
-            currentDoc.NoteNumbering,
-            currentDoc.ShowsRevisions);
+        var finalDoc = new RichTextDocument(paragraphs ?? _paragraphs, RunningContent, Shapes, PageGeometry,
+            newTables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
 
         return (finalDoc, result);
     }
@@ -1452,7 +1521,7 @@ public sealed partial class RichTextDocument
         int tableIndex = IndexOfTable(table);
         if (tableIndex < 0) return this;
 
-        var currentDoc = this;
+        RichTextParagraph[]? paragraphs = null;
         for (int r = 0; r < table.Rows.Count; r++)
         {
             var row = table.Rows[r];
@@ -1462,24 +1531,24 @@ public sealed partial class RichTextDocument
                 if (cell.IsRowSpanContinuation || string.IsNullOrWhiteSpace(cell.NumberFormat) || cell.ParagraphCount == 0)
                     continue;
 
-                if (cell.ParagraphIndex >= currentDoc.Paragraphs.Count)
+                if (cell.ParagraphIndex >= _paragraphs.Length)
                     continue;
 
-                string currentText = currentDoc.Paragraphs[cell.ParagraphIndex].Text;
-                var rawVal = CellValue.Parse(currentText);
+                RichTextParagraph p = (paragraphs ?? _paragraphs)[cell.ParagraphIndex];
+                var rawVal = CellValue.Parse(p.Text);
                 var formatted = CellNumberFormatter.Format(rawVal, cell.NumberFormat, culture);
 
-                var p = currentDoc.Paragraphs[cell.ParagraphIndex];
                 var style = p.Runs.Count > 0 ? p.Runs[0].Style : p.MarkStyle;
                 if (formatted.Color.HasValue)
                     style = style with { Foreground = formatted.Color.Value };
 
-                var newP = RichTextParagraph.Create(formatted.Text, style, p.Style);
-                currentDoc = currentDoc.ReplaceParagraph(cell.ParagraphIndex, newP);
+                paragraphs ??= (RichTextParagraph[])_paragraphs.Clone();
+                paragraphs[cell.ParagraphIndex] = RichTextParagraph.Create(formatted.Text, style, p.Style);
             }
         }
 
-        return currentDoc;
+        return paragraphs is null ? this : new RichTextDocument(paragraphs, RunningContent, Shapes, PageGeometry, Tables,
+            StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
     }
 
     /// <summary>
