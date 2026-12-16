@@ -321,7 +321,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         _currentPageGeometry = document.PageGeometry;
         _verticalWriting = document.PageGeometry?.VerticalWriting == true;
         bool IsHidden(int index) => DocumentSection.Containing(document.Sections, index)?.Hidden == true;
-        _documentShapes = document.Shapes.Where(shape => !IsHidden(shape.ParagraphIndex)).ToArray();
+        _documentShapes = document.Shapes.Where(shape => !IsHidden(shape.ParagraphIndex) && !HiddenWithAnchor(document, shape)).ToArray();
         ILookup<int, DocumentShape> shapesByAnchor = _documentShapes.ToLookup(shape => shape.ParagraphIndex);
         _background = document.PageBackground;
         _styleDefaults = document.StyleDefaults;
@@ -3630,7 +3630,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             }
 
             RichTextParagraph paragraph = document.Paragraphs[index];
-            if (IsWhollyHidden(paragraph) && !document.Shapes.Any(shape => shape.ParagraphIndex == index))
+            if (IsWhollyHidden(paragraph) &&
+                !document.Shapes.Any(shape => shape.ParagraphIndex == index && !HiddenWithAnchor(document, shape)))
             {
                 numbering.Advance(paragraph.Style);
                 index++;
@@ -3701,7 +3702,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             // Use this document's shapes: text boxes have their own paragraph
             // indices and must not pick up the body's objects by coincidence.
             double objectBottom = document.Shapes.Where(shape => shape.ParagraphIndex == index &&
-                    shape.OffsetXFromCell && shape.Wraps && !shape.IsPageAnchored && !shape.OffsetFromPage)
+                    shape.OffsetXFromCell && shape.Wraps && !shape.IsPageAnchored && !shape.OffsetFromPage &&
+                    !HiddenWithAnchor(document, shape))
                 .Select(shape => anchorTop + shape.OffsetY + BoxHeight(shape)).DefaultIfEmpty(anchorTop).Max();
             if (objectBottom > anchorTop && paragraphPieces.Count > 0)
             {
@@ -3748,7 +3750,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         foreach (DocumentShape shape in document.Shapes)
         {
             if (shape.ParagraphIndex != index || !shape.OffsetXFromCell || !shape.Wraps || shape.IsPageAnchored ||
-                shape.OffsetFromPage)
+                shape.OffsetFromPage || HiddenWithAnchor(document, shape))
                 continue;
 
             double boxWidth = BoxWidth(shape);
@@ -4827,6 +4829,25 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// </summary>
     private static bool IsWhollyHidden(RichTextParagraph paragraph) =>
         paragraph.MarkStyle.Hidden && paragraph.Runs.All(run => run.Style.Hidden);
+
+    /// <summary>
+    /// True for an object anchored in a wholly hidden paragraph, which Writer
+    /// hides with it (<c>SwTextFrame::HideAndShowObjects</c> moves every object
+    /// of a hidden paragraph to the invisible layer): it is neither drawn nor
+    /// wrapped around, and the paragraph then takes no room. tdf119800.docx
+    /// anchors a text box holding a table in an empty paragraph whose mark is
+    /// hidden, and LibreOffice draws none of it.
+    /// </summary>
+    /// <remarks>
+    /// An object set as a character is a character of the paragraph in Writer,
+    /// one this model does not mark hidden, so a paragraph holding one is not
+    /// taken to be hidden.
+    /// </remarks>
+    private static bool HiddenWithAnchor(RichTextDocument document, DocumentShape shape) =>
+        !shape.IsAsCharacter && !shape.IsPageAnchored &&
+        (uint)shape.ParagraphIndex < (uint)document.ParagraphCount &&
+        IsWhollyHidden(document.Paragraphs[shape.ParagraphIndex]) &&
+        !document.Shapes.Any(other => other.ParagraphIndex == shape.ParagraphIndex && other.IsAsCharacter);
 
     /// <summary>
     /// The paragraph at <paramref name="index"/> joined with those after it
