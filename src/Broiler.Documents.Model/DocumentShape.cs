@@ -183,6 +183,24 @@ public sealed class DocumentShape(
     public bool InlineInSource { get; init; }
 
     /// <summary>
+    /// The place in its paragraph's text where the shape stands as a character,
+    /// or null for a shape the layout places by its offsets. The layout sets a
+    /// box of the slot's size at that place in the line, so tabs, alignment and
+    /// line breaking move it as they move a picture, and the line grows to hold
+    /// it. The shape is drawn where the box lands, <see cref="OffsetX"/> and
+    /// <see cref="OffsetY"/> from the box's top left corner. The members of one
+    /// drawn group share one slot, which is one box.
+    /// </summary>
+    /// <remarks>
+    /// The text is left as the source wrote it: the box is not a character of
+    /// the paragraph, so a writer, the text the document reads as, and every
+    /// edit see the paragraph without it. An edit before the slot's offset
+    /// moves the text past it, as an edit above a shape moves the paragraphs
+    /// past its anchor.
+    /// </remarks>
+    public ShapeCharacterSlot? CharacterSlot { get; init; }
+
+    /// <summary>
     /// The drawn group the shape is a member of, numbered from one in reading
     /// order, or nought for a shape drawn on its own: the members of one DOCX
     /// <c>wpg:wgp</c> group share the number.
@@ -481,6 +499,10 @@ public sealed class DocumentShape(
             IsCustomShape = IsCustomShape,
             IsTextFrame = IsTextFrame,
             InlineInSource = InlineInSource,
+            // The slot holds the shape in its own paragraph's line; a shape
+            // moved anywhere else is placed by its new offsets.
+            CharacterSlot = offsetX == OffsetX && offsetY == OffsetY && anchorPage == AnchorPage && offsetFromPage == OffsetFromPage
+                ? CharacterSlot : null,
             GroupNumber = GroupNumber,
             FitsText = FitsText,
             ShrinksWidthToText = ShrinksWidthToText,
@@ -541,6 +563,30 @@ public sealed class DocumentShape(
     public bool IsRule =>
         !Outline.IsEmpty && Outline.A > 0 &&
         ((Width <= 0 && Height > 0) || (Height <= 0 && Width > 0));
+}
+
+/// <summary>
+/// Where a shape set as a character stands in its paragraph: before the
+/// character at <see cref="Offset"/>, in a box of <see cref="Width"/> by
+/// <see cref="Height"/> points that sits on the line's baseline as a picture
+/// does. DOCX's <c>wp:inline</c> states one, with the drawing's extent and the
+/// effect extent around it.
+/// </summary>
+/// <remarks>
+/// A class rather than a record, because a slot is one box however many shapes
+/// share it: the members of a drawn group each hold the same instance, and two
+/// drawings of one size at one offset are still two boxes.
+/// </remarks>
+public sealed class ShapeCharacterSlot(int offset, double width, double height)
+{
+    /// <summary>The offset in the paragraph's text the box stands before.</summary>
+    public int Offset { get; } = Math.Max(0, offset);
+
+    /// <summary>The box's width, in points.</summary>
+    public double Width { get; } = double.IsFinite(width) && width > 0 ? width : 0;
+
+    /// <summary>The box's height above the baseline, in points.</summary>
+    public double Height { get; } = double.IsFinite(height) && height > 0 ? height : 0;
 }
 
 /// <summary>
