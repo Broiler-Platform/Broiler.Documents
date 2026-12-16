@@ -863,8 +863,9 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         // Places a floating table's rows from top down, out of the flow: y does
         // not move. Rows that run past the foot of the page are cut where a row
         // may be cut, and what is left goes to the top of the next page, as
-        // LibreOffice splits the frame it imports such a table into.
-        void PlaceFloating(List<RowBox> rows, double left, double top, double width, DocumentTable table, ListNumberer headerStart, int rowOffset = 0)
+        // LibreOffice splits the frame it imports such a table into. True when
+        // none of it stands here: the whole table waits for the next page.
+        bool PlaceFloating(List<RowBox> rows, double left, double top, double width, DocumentTable table, ListNumberer headerStart, int rowOffset = 0)
         {
             TablePosition position = table.Position!;
             double remainingHeight = rows.Sum(row => row.Height);
@@ -917,7 +918,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             if (top >= contentBottom - 0.01)
             {
                 floatCarry.Enqueue(new FloatCarry(rows, left, width, table, headerStart, rowOffset));
-                return;
+                return false;
             }
 
             int floatLinesStart = floatLines.Count;
@@ -978,7 +979,13 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 if (rowTop + row.Height > contentBottom)
                 {
                     bool canSplitRow = row.CanSplit && !(table.KeepTogether && totalFloatingHeight <= contentBottom - pageTop);
-                    if (canSplitRow && row.SplitAt(contentBottom - rowTop, allowStranding: !placed) is (RowBox fitted, var rest))
+                    // A first row is cut short of its stated floor, or with a cell
+                    // left empty, only where moving it would not help: at the top
+                    // of the page, or when it is taller than a page. Otherwise the
+                    // whole table goes to the next page, as an inline table's does
+                    // (tdf#170846: LibreOffice 26.2 moves the frame forward).
+                    bool strand = !placed && (rowTop <= pageTop + 0.01 || row.Height > contentBottom - pageTop);
+                    if (canSplitRow && row.SplitAt(contentBottom - rowTop, allowStranding: strand) is (RowBox fitted, var rest))
                     {
                         fitted.PlaceAt(rowTop, 0, floatLines, floatCells, _paragraphTops);
                         rowTop += fitted.Height;
@@ -989,25 +996,6 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                         var carried = new List<RowBox> { rest };
                         carried.AddRange(rows.Skip(i + 1));
                         floatCarry.Enqueue(new FloatCarry(carried, left, width, table, headerStart, rowOffset + i));
-                        break;
-                    }
-
-                    // tdf170846_2.docx: a first row whose lines would fit but whose
-                    // keep-with-next and keep-lines paragraphs fuse into one piece
-                    // that does not. LibreOffice cannot split the frame there and
-                    // does not move it either: the frame stays at its anchor and is
-                    // cut off at the foot of the body.
-                    if (!placed && canSplitRow && rowTop > pageTop + 0.01 &&
-                        row.Lines.Count > 0 && row.Lines.Min(line => line.Top + line.Height) <= contentBottom - rowTop)
-                    {
-                        row.Clipped(contentBottom - rowTop).PlaceAt(rowTop, 0, floatLines, floatCells, _paragraphTops);
-                        rowTop = contentBottom;
-                        placed = true;
-                        if (i + 1 < rows.Count)
-                        {
-                            floatCarry.Enqueue(new FloatCarry(
-                                rows.GetRange(i + 1, rows.Count - i - 1), left, width, table, headerStart, actualRowIndex + 1));
-                        }
                         break;
                     }
 
@@ -1025,7 +1013,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
             // Text runs beside the table where a side of the column has room for
             // it, and below it where neither does.
-            if (!placed) return;
+            if (!placed) return rows.Count > 0;
 
             var thisTableCells = floatCells.GetRange(floatCellsStart, floatCells.Count - floatCellsStart);
             var thisTableLines = floatLines.GetRange(floatLinesStart, floatLines.Count - floatLinesStart);
@@ -1057,6 +1045,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 _wrap.AddBox(box.Top, box.Bottom,
                     box.Left - setup.ContentLeftPoints, box.Right - setup.ContentLeftPoints, box.Wrap);
             }
+            return false;
         }
 
         // Where a table in the flow can start: below every floating table on the
@@ -1129,7 +1118,15 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             double top = setup.Continuous && position.VerticalAnchor != TableAnchor.Text
                 ? y
                 : position.TopIn(boxTop, boxHeight, height, pageNumber);
-            PlaceFloating(rows, left, top, width, table, headerStart);
+            // A table that moves on whole takes the paragraph it hangs from with
+            // it, as LibreOffice moves the frame's anchor forward (tdf#170846):
+            // the text after it continues on the next page, below the table.
+            if (PlaceFloating(rows, left, top, width, table, headerStart) &&
+                position.VerticalAnchor == TableAnchor.Text && !setup.Continuous && columns.Count == 1 &&
+                (currentLines.Count > 0 || floatLines.Count > 0 || currentCells.Count > 0 || floatCells.Count > 0))
+            {
+                BreakPage();
+            }
         }
 
         void NextColumn()
@@ -4296,20 +4293,6 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         /// Moves the row to <paramref name="top"/>, and <paramref name="shift"/>
         /// points across into the text column it lands in, and hands it to the page.
         /// </summary>
-        /// <summary>
-        /// The row cut off at <paramref name="room"/> with nothing carried on:
-        /// the lines and nested boxes that start above the cut, in boxes that
-        /// end at it, as LibreOffice clips a frame that runs past the body.
-        /// </summary>
-        public RowBox Clipped(double room)
-        {
-            var clipped = new RowBox { Height = room, MinimumHeight = room, CanSplit = false };
-            clipped.Boxes.AddRange(Boxes);
-            clipped.Lines.AddRange(Lines.Where(line => line.Top < room));
-            clipped.Cells.AddRange(Cells.Where(cell => cell.Bounds.Top < room));
-            return clipped;
-        }
-
         public void PlaceAt(double top, double shift, List<LayoutLine> lines, List<LayoutCell> cells, Dictionary<int, double> paragraphTops)
         {
             foreach (CellLines content in Contents)

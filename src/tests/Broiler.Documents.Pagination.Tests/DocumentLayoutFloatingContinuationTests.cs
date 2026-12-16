@@ -47,27 +47,10 @@ public sealed class DocumentLayoutFloatingContinuationTests
     }
 
     [Fact]
-    public void A_First_Row_Fused_By_Keeps_Stays_At_Its_Anchor_And_Is_Clipped_At_The_Foot()
+    public void A_First_Row_Fused_By_Keeps_Moves_The_Whole_Table_To_The_Next_Page()
     {
-        // tdf170846_2.docx: LibreOffice neither splits nor moves the frame.
-        static RichTextParagraph Kept(string text) => RichTextParagraph.Create(text, InlineStyle.Default,
-            ParagraphStyle.Default with { LineHeightRule = LineHeightRule.Exact, LineHeight = 10, KeepWithNext = true, KeepTogether = true });
-        var table = new DocumentTable(3, 3, [new TableRow([new TableCell(3, 3, 0)])], [100], cellPadding: 0,
-            position: new TablePosition(TableAnchor.Text, 0, TableAnchor.Text, 0));
-        var pages = Layout(RichTextDocument.FromParagraphs([Text("before1"), Text("before2"), Text("before3"),
-            Kept("c1"), Kept("c2"), Kept("c3")]).WithTables([table]), 70).Pages;
-        var cell = Assert.Single(pages[0].Cells);
-        Assert.Equal(40, cell.Bounds.Top, 3);
-        Assert.Equal(60, cell.Bounds.Bottom, 3);
-        var text = pages[0].Lines.SelectMany(line => line.Pieces).Select(piece => piece.Text).ToArray();
-        Assert.Contains("c1", text);
-        Assert.Contains("c2", text);
-        Assert.DoesNotContain(pages.Skip(1).SelectMany(page => page.Cells), _ => true);
-    }
-
-    [Fact]
-    public void Rows_After_A_Clipped_First_Row_Continue_On_The_Next_Page()
-    {
+        // tdf170846_2.docx: LibreOffice 24.2 left the frame at its anchor, cut
+        // off at the foot of the body; 26.2 (tdf#170846) moves it forward.
         static RichTextParagraph Kept(string text) => RichTextParagraph.Create(text, InlineStyle.Default,
             ParagraphStyle.Default with { LineHeightRule = LineHeightRule.Exact, LineHeight = 10, KeepWithNext = true, KeepTogether = true });
         var table = new DocumentTable(3, 5,
@@ -84,9 +67,47 @@ public sealed class DocumentLayoutFloatingContinuationTests
         var pages = Layout(document, 70).Pages;
 
         Assert.Equal(2, pages.Count);
-        Assert.Equal(60, Assert.Single(pages[0].Cells).Bounds.Bottom, 3);
-        Assert.Equal(["c4", "c5"], Assert.Single(pages[1].FloatingTables).Lines
+        Assert.Empty(pages[0].Cells);
+        Assert.Equal(10, pages[1].Cells[0].Bounds.Top, 3);
+        Assert.Equal(["c1", "c2", "c3", "c4", "c5"], Assert.Single(pages[1].FloatingTables).Lines
             .Select(line => string.Concat(line.Pieces.Select(piece => piece.Text))));
+    }
+
+    [Fact]
+    public void A_First_Row_Whose_Minimum_Height_Does_Not_Fit_Moves_The_Whole_Table()
+    {
+        // tdf170846_1.docx: the first row's text fits at the anchor, its
+        // stated floor does not; LibreOffice 26.2 moves the frame forward.
+        var table = new DocumentTable(3, 2,
+            [
+                new TableRow([new TableCell(3, 1, 0)], minHeight: 30),
+                new TableRow([new TableCell(4, 1, 0)]),
+            ],
+            [180], cellPadding: 0, position: new TablePosition(TableAnchor.Text, 0, TableAnchor.Text, 0));
+        var document = RichTextDocument.FromParagraphs(
+            [Text("before1"), Text("before2"), Text("before3"), Text("a1"), Text("a2"), Text("after")]).WithTables([table]);
+
+        var pages = Layout(document, 70).Pages;
+
+        Assert.Equal(2, pages.Count);
+        Assert.Empty(pages[0].Cells);
+        Assert.Equal(10, pages[1].Cells[0].Bounds.Top, 3);
+        LayoutFloatingTable floating = Assert.Single(pages[1].FloatingTables);
+        Assert.Equal(["a1", "a2"], floating.Lines.Select(line => string.Concat(line.Pieces.Select(piece => piece.Text))));
+        // The paragraph the table hangs from moves with it, and the text runs on below.
+        LayoutLine after = Assert.Single(pages[1].Lines, line => line.ParagraphIndex == 5);
+        Assert.True(after.Top >= floating.Bounds.Bottom - 0.01);
+    }
+
+    [Fact]
+    public void A_First_Row_Taller_Than_A_Page_Still_Splits_At_Its_Anchor()
+    {
+        var table = new DocumentTable(1, 1, [new TableRow([new TableCell(1, 1, 0)], minHeight: 80)], [100], cellPadding: 0,
+            position: new TablePosition(TableAnchor.Text, 0, TableAnchor.Text, 0));
+        var pages = Layout(RichTextDocument.FromParagraphs([Text("before"), Text("cell")]).WithTables([table]), 70).Pages;
+
+        Assert.Equal(20, pages[0].Cells[0].Bounds.Top, 3);
+        Assert.Contains(pages[0].Lines.SelectMany(line => line.Pieces), piece => piece.Text == "cell");
     }
 
     [Theory]
