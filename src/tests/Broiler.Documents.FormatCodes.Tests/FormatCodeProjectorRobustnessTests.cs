@@ -102,6 +102,79 @@ public sealed class FormatCodeProjectorRobustnessTests
     }
 
     [Fact]
+    public void Many_Table_Cells_Are_Part_Of_The_Background_Projection_Threshold()
+    {
+        var rowCount = FormatCodeProjectionPolicy.MaxSynchronousStructuralUnits / 2;
+        var rows = new List<TableRow>(rowCount);
+        for (int r = 0; r < rowCount; r++)
+            rows.Add(new TableRow([new TableCell(0, r == 0 ? 1 : 0, 0), new TableCell(r == 0 ? 1 : 0, 0, 1)]));
+
+        var document = RichTextDocument.Empty.WithTables([new DocumentTable(0, 1, rows)]);
+        Assert.True(FormatCodeProjectionPolicy.RecommendBackgroundProjection(document));
+    }
+
+    [Fact]
+    public void Clearing_All_Table_Text_Leaves_Zero_Paragraph_Cells_Projectable()
+    {
+        RichTextDocument grid = RichTextDocument.FromParagraphs([
+            RichTextParagraph.Plain("a1"),
+            RichTextParagraph.Plain("b1"),
+            RichTextParagraph.Plain("a2"),
+            RichTextParagraph.Plain("b2"),
+        ]).WithTables([
+            new DocumentTable(0, 4, [
+                new TableRow([new TableCell(0, 1, 0), new TableCell(1, 1, 1)]),
+                new TableRow([new TableCell(2, 1, 0), new TableCell(3, 1, 1)]),
+            ], [100, 100]),
+        ]);
+        RichTextDocument cleared = grid.DeleteRange(
+            new RichTextRange(grid.PositionAt(0, 0), grid.PositionAt(3, 2))).Document;
+
+        FormatCodeProjection projection = FormatCodeProjector.Project(
+            cleared, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(
+            "[Table Def:I;2,100pt,100pt]\n" +
+            "[TRow][TCell][TCell]\n" +
+            "[TRow][TCell][TCell][Empty Paragraph][Table Off]",
+            projection.Text);
+        for (int offset = 0; offset <= projection.Text.Length; offset++)
+            Assert.True(cleared.IsValid(projection.MapProjectedOffset(offset).DocumentPosition));
+    }
+
+    [Fact]
+    public void Malformed_Table_Falls_Back_To_Paragraph_Content_Between_Table_Bounds()
+    {
+        RichTextDocument document = RichTextDocument.FromParagraphs([
+            RichTextParagraph.Plain("p0"),
+            RichTextParagraph.Plain("p1"),
+        ]).WithTables([
+            new DocumentTable(0, 2, [], [50, 50]),
+        ]);
+
+        FormatCodeProjection projection = FormatCodeProjector.Project(
+            document, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(
+            "[Table Def:I;2,50pt,50pt]\n" +
+            "p0[Paragraph Break]\np1[Table Off]",
+            projection.Text);
+    }
+
+    [Fact]
+    public void Table_Name_Respects_MaxQuotedValueCharacters_Limit()
+    {
+        RichTextDocument document = RichTextDocument.FromPlainText("a").WithTables([
+            new DocumentTable(0, 1, [new TableRow([new TableCell(0, 1, 0)])], name: "LongTableName"),
+        ]);
+
+        Assert.Throws<FormatCodeProjectionLimitException>(() => FormatCodeProjector.Project(
+            document,
+            new FormatCodeProjectionOptions { MaxQuotedValueCharacters = 4 },
+            TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
     public void Configured_Resource_Limits_Fail_Before_Expansion()
     {
         Assert.Throws<FormatCodeProjectionLimitException>(() => FormatCodeProjector.Project(

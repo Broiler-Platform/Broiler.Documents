@@ -87,6 +87,33 @@ Printable Unicode, including valid surrogate pairs and combining marks, remains
 literal. Within quoted values, `\`, `[`, `]`, and `"` receive a leading
 backslash; non-printing code units use `\u{XXXX}`.
 
+## Table commands
+
+Tables project using definition, row, cell, and terminator structure codes:
+
+| Construct | Canonical output |
+|---|---|
+| Table start | `[Table Def:id;columns]` or `[Table Def:id;columns,w1pt,w2pt,...]` followed by LF |
+| Row start | `[TRow]` (with `header` and/or `hidden` flags when set, e.g. `[TRow header]`); preceded by LF after the first row |
+| Cell start | `[TCell]` (or `[TCell span=C×R]` when `ColumnSpan > 1` or `RowSpan > 1`); `IsRowSpanContinuation` cells are omitted |
+| Table end | `[Table Off]` |
+
+- `id` is the table's sequential Roman numeral (`I`, `II`, `III`, ...; decimal for
+  `>= 4000`) in document traversal order, or the quoted, escaped `Name` when
+  set.
+- Column widths use points (`pt`) formatted with up to two decimal places (`0.##`,
+  invariant culture), or `auto` for non-positive or unstated individual columns
+  when a column-width list is present. When `ColumnWidths` is empty, column
+  widths are omitted after the column count.
+- Non-default table properties append `;width=number%` (or `;width=numberpt` when
+  preferred width differs from column total or widths are omitted),
+  `;align=CENTER|END|INSIDE|OUTSIDE|NONE`, `;indent=numberpt`, `;floating`, and
+  `;page-break` before the closing `]`.
+- Between cells in the same row, `[TCell]` replaces `[Paragraph Break]`. Multiple
+  paragraphs within a single cell retain `[Paragraph Break]` followed by LF.
+  Nested tables inside a cell emit their own `[Table Def:...]...[Table Off]` block
+  around the nested paragraphs.
+
 ## Mappings and overlays
 
 Canonical tokens concatenate exactly to `FormatCodeProjection.Text`. Every

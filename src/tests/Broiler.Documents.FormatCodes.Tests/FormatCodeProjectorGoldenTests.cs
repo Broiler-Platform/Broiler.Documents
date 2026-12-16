@@ -233,4 +233,128 @@ public sealed class FormatCodeProjectorGoldenTests
         Assert.False(FormatCodeEditValidator.Validate(document, new RemoveFormatCodeShapeIntent(removeIntent.Range, 99)).IsValid);
     }
 
+    [Fact]
+    public void Table_Projects_With_WordPerfect_Style_Definition_Row_Cell_And_Off_Codes()
+    {
+        var paragraphs = new List<RichTextParagraph>();
+        var rows = new List<TableRow>();
+        for (int r = 1; r <= 3; r++)
+        {
+            var cells = new List<TableCell>();
+            for (int c = 0; c < 6; c++)
+            {
+                char colName = (char)('A' + c);
+                cells.Add(new TableCell(paragraphs.Count, 1, c));
+                paragraphs.Add(RichTextParagraph.Plain($"{colName}{r}"));
+            }
+            rows.Add(new TableRow(cells));
+        }
+        paragraphs.Add(RichTextParagraph.Empty);
+
+        var table = new DocumentTable(0, 18, rows, [77.76, 77.76, 77.76, 77.76, 77.76, 77.76]);
+        RichTextDocument document = RichTextDocument.FromParagraphs(paragraphs).WithTables([table]);
+
+        FormatCodeProjection projection = FormatCodeProjector.Project(
+            document, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(
+            "[Table Def:I;6,77.76pt,77.76pt,77.76pt,77.76pt,77.76pt,77.76pt]\n" +
+            "[TRow][TCell]A1[TCell]B1[TCell]C1[TCell]D1[TCell]E1[TCell]F1\n" +
+            "[TRow][TCell]A2[TCell]B2[TCell]C2[TCell]D2[TCell]E2[TCell]F2\n" +
+            "[TRow][TCell]A3[TCell]B3[TCell]C3[TCell]D3[TCell]E3[TCell]F3[Table Off][Paragraph Break]\n" +
+            "[Empty Paragraph]",
+            projection.Text);
+        Assert.Equal(projection.Text, string.Concat(projection.Tokens.Select(t => t.DisplayText)));
+        Assert.Contains(projection.Tokens, t => t.Kind == FormatCodeTokenKind.StructureCode && t.DisplayText == "[Table Def:I;6,77.76pt,77.76pt,77.76pt,77.76pt,77.76pt,77.76pt]");
+        Assert.Equal(3, projection.Tokens.Count(t => t.Kind == FormatCodeTokenKind.StructureCode && t.DisplayText == "[TRow]"));
+        Assert.Equal(18, projection.Tokens.Count(t => t.Kind == FormatCodeTokenKind.StructureCode && t.DisplayText == "[TCell]"));
+        Assert.Contains(projection.Tokens, t => t.Kind == FormatCodeTokenKind.StructureCode && t.DisplayText == "[Table Off]");
+    }
+
+    [Fact]
+    public void Table_With_Surrounding_Paragraphs_Multi_Paragraph_Cell_And_Nested_Table_Projects_Cleanly()
+    {
+        RichTextDocument document = RichTextDocument.FromParagraphs([
+            RichTextParagraph.Plain("Intro"),
+            RichTextParagraph.Plain("Line 1"),
+            RichTextParagraph.Plain("Line 2"),
+            RichTextParagraph.Plain("Inner 1"),
+            RichTextParagraph.Plain("Inner 2"),
+            RichTextParagraph.Plain("Outro"),
+        ]).WithTables([
+            new DocumentTable(
+                1,
+                4,
+                [
+                    new TableRow([
+                        new TableCell(1, 2, 0),
+                        new TableCell(3, 2, 1, tables: [
+                            new DocumentTable(
+                                3,
+                                2,
+                                [new TableRow([new TableCell(3, 1, 0), new TableCell(4, 1, 1)])],
+                                [50, 50]),
+                        ]),
+                    ]),
+                ],
+                [100, 120]),
+        ]);
+
+        FormatCodeProjection projection = FormatCodeProjector.Project(
+            document, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(
+            "Intro[Paragraph Break]\n" +
+            "[Table Def:I;2,100pt,120pt]\n" +
+            "[TRow][TCell]Line 1[Paragraph Break]\nLine 2" +
+            "[TCell][Table Def:II;2,50pt,50pt]\n" +
+            "[TRow][TCell]Inner 1[TCell]Inner 2[Table Off][Table Off][Paragraph Break]\n" +
+            "Outro",
+            projection.Text);
+    }
+
+    [Fact]
+    public void Table_Metadata_Merged_Cells_And_Row_Flags_Project_Deterministically()
+    {
+        RichTextDocument document = RichTextDocument.FromParagraphs([
+            RichTextParagraph.Create("Header", new InlineStyle { Bold = true }),
+            RichTextParagraph.Plain("Merged"),
+            RichTextParagraph.Plain("B2"),
+            RichTextParagraph.Plain("Second"),
+        ]).WithTables([
+            new DocumentTable(
+                0,
+                3,
+                [
+                    new TableRow([new TableCell(0, 1, 0, columnSpan: 2)], isHeader: true),
+                    new TableRow([new TableCell(1, 1, 0, rowSpan: 2), new TableCell(2, 1, 1)]),
+                    new TableRow([new TableCell(3, 0, 0, isRowSpanContinuation: true)], isHidden: true),
+                ],
+                columnWidths: null,
+                preferredWidth: 360,
+                alignment: TableAlignment.Center,
+                leftIndent: 18,
+                pageBreakBefore: true,
+                position: new TablePosition(TableAnchor.Margin, 0, TableAnchor.Text, 0),
+                name: "Summary [Q1]"),
+            new DocumentTable(
+                3,
+                1,
+                [new TableRow([new TableCell(3, 1, 0)])],
+                widthPercent: 50),
+        ]);
+
+        FormatCodeProjection projection = FormatCodeProjector.Project(
+            document, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(
+            "[Table Def:\"Summary \\[Q1\\]\";2;width=360pt;align=CENTER;indent=18pt;floating;page-break]\n" +
+            "[TRow header][TCell span=2×1][Bold ON]Header[Bold OFF]\n" +
+            "[TRow][TCell span=1×2]Merged[TCell]B2\n" +
+            "[TRow hidden][Table Off][Paragraph Break]\n" +
+            "[Table Def:II;1;width=50%]\n" +
+            "[TRow][TCell]Second[Table Off]",
+            projection.Text);
+    }
+
 }

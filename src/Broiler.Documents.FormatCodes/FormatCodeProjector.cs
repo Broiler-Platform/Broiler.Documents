@@ -22,76 +22,16 @@ public sealed class FormatCodeProjector
 
         var builder = new ProjectionBuilder(document, options, cancellationToken);
         Dictionary<int, List<int>> shapeIndices = IndexShapes(document, options, cancellationToken);
-        for (int paragraphIndex = 0; paragraphIndex < document.ParagraphCount; paragraphIndex++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            RichTextParagraph paragraph = document.Paragraphs[paragraphIndex];
-            RichTextPosition paragraphStart = new(paragraphIndex, 0);
-            RichTextPosition paragraphEnd = new(paragraphIndex, paragraph.Length);
-            var paragraphRange = new RichTextRange(paragraphStart, paragraphEnd);
-
-            EmitParagraphStyle(builder, paragraph.Style, paragraphStart, paragraphRange);
-            if (shapeIndices.TryGetValue(paragraphIndex, out List<int>? shapes))
-                EmitAnchoredShapes(builder, document, shapes, paragraphStart);
-
-            InlineStyle previousStyle = InlineStyle.Default;
-            RichTextRange previousRange = RichTextRange.Caret(paragraphStart);
-            int offset = 0;
-            foreach (StyleRun run in paragraph.Runs)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                RichTextPosition runStart = new(paragraphIndex, offset);
-                RichTextPosition runEnd = new(paragraphIndex, offset + run.Length);
-                var currentRange = new RichTextRange(runStart, runEnd);
-
-                EmitInlineTransition(
-                    builder,
-                    previousStyle,
-                    run.Style,
-                    runStart,
-                    previousRange,
-                    currentRange);
-                EmitContent(builder, paragraph.Text, paragraphIndex, offset, run.Length, run.Style.IsNote, run.Style.Image);
-
-                previousStyle = run.Style;
-                previousRange = currentRange;
-                offset += run.Length;
-            }
-
-            EmitInlineTransition(
-                builder,
-                previousStyle,
-                InlineStyle.Default,
-                paragraphEnd,
-                previousRange,
-                RichTextRange.Caret(paragraphEnd));
-
-            if (paragraph.Length == 0)
-            {
-                builder.AddToken(
-                    FormatCodeTokenKind.StructureCode,
-                    "[Empty Paragraph]",
-                    paragraphStart,
-                    paragraphStart,
-                    RichTextRange.Caret(paragraphStart),
-                    FormatCodeMappingMode.Boundary);
-            }
-
-            if (paragraphIndex < document.ParagraphCount - 1)
-            {
-                RichTextPosition nextStart = new(paragraphIndex + 1, 0);
-                builder.AddToken(
-                    FormatCodeTokenKind.StructureCode,
-                    "[Paragraph Break]\n",
-                    paragraphEnd,
-                    nextStart,
-                    new RichTextRange(paragraphEnd, nextStart),
-                    FormatCodeMappingMode.Expanded,
-                    StructureDescriptor(
-                        FormatCodeProperty.ParagraphBreak,
-                        new RichTextRange(paragraphEnd, nextStart)));
-            }
-        }
+        var tableCounter = new TableCounter();
+        EmitParagraphRange(
+            builder,
+            document,
+            document.Tables,
+            0,
+            document.ParagraphCount,
+            shapeIndices,
+            tableCounter,
+            cancellationToken);
 
         FormatCodeProjection canonical = builder.Build([]);
         if (options.PendingStyle is not FormatCodePendingStyle pending)
@@ -502,6 +442,448 @@ public sealed class FormatCodeProjector
         RichTextRange range,
         ParagraphStyleDelta delta) =>
         new(property, new ApplyFormatCodeParagraphIntent(range, delta));
+
+    private static readonly (int Value, string Symbol)[] RomanNumerals =
+    [
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+
+    private sealed class TableCounter
+    {
+        public int Next() => ++_count;
+        private int _count;
+    }
+
+    private static void EmitParagraphRange(
+        ProjectionBuilder builder,
+        RichTextDocument document,
+        IReadOnlyList<DocumentTable> tables,
+        int startParagraph,
+        int endParagraph,
+        Dictionary<int, List<int>> shapeIndices,
+        TableCounter tableCounter,
+        CancellationToken cancellationToken)
+    {
+        int p = startParagraph;
+        while (p < endParagraph)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            DocumentTable? table = FindTableStartingAt(tables, p, endParagraph);
+            if (table is not null)
+            {
+                EmitTable(builder, document, table, endParagraph, shapeIndices, tableCounter, cancellationToken);
+                p = Math.Min(table.ParagraphEnd, endParagraph);
+            }
+            else
+            {
+                EmitSingleParagraph(builder, document, p, shapeIndices, cancellationToken);
+                p++;
+            }
+
+            if (p < endParagraph)
+                EmitParagraphBreak(builder, document, p - 1);
+        }
+    }
+
+    private static void EmitSingleParagraph(
+        ProjectionBuilder builder,
+        RichTextDocument document,
+        int paragraphIndex,
+        Dictionary<int, List<int>> shapeIndices,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        RichTextParagraph paragraph = document.Paragraphs[paragraphIndex];
+        RichTextPosition paragraphStart = new(paragraphIndex, 0);
+        RichTextPosition paragraphEnd = new(paragraphIndex, paragraph.Length);
+        var paragraphRange = new RichTextRange(paragraphStart, paragraphEnd);
+
+        EmitParagraphStyle(builder, paragraph.Style, paragraphStart, paragraphRange);
+        if (shapeIndices.TryGetValue(paragraphIndex, out List<int>? shapes))
+            EmitAnchoredShapes(builder, document, shapes, paragraphStart);
+
+        InlineStyle previousStyle = InlineStyle.Default;
+        RichTextRange previousRange = RichTextRange.Caret(paragraphStart);
+        int offset = 0;
+        foreach (StyleRun run in paragraph.Runs)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            RichTextPosition runStart = new(paragraphIndex, offset);
+            RichTextPosition runEnd = new(paragraphIndex, offset + run.Length);
+            var currentRange = new RichTextRange(runStart, runEnd);
+
+            EmitInlineTransition(
+                builder,
+                previousStyle,
+                run.Style,
+                runStart,
+                previousRange,
+                currentRange);
+            EmitContent(builder, paragraph.Text, paragraphIndex, offset, run.Length, run.Style.IsNote, run.Style.Image);
+
+            previousStyle = run.Style;
+            previousRange = currentRange;
+            offset += run.Length;
+        }
+
+        EmitInlineTransition(
+            builder,
+            previousStyle,
+            InlineStyle.Default,
+            paragraphEnd,
+            previousRange,
+            RichTextRange.Caret(paragraphEnd));
+
+        if (paragraph.Length == 0)
+        {
+            builder.AddToken(
+                FormatCodeTokenKind.StructureCode,
+                "[Empty Paragraph]",
+                paragraphStart,
+                paragraphStart,
+                RichTextRange.Caret(paragraphStart),
+                FormatCodeMappingMode.Boundary);
+        }
+    }
+
+    private static void EmitParagraphBreak(ProjectionBuilder builder, RichTextDocument document, int paragraphIndex)
+    {
+        RichTextPosition paragraphEnd = new(paragraphIndex, document.Paragraphs[paragraphIndex].Length);
+        RichTextPosition nextStart = new(paragraphIndex + 1, 0);
+        builder.AddToken(
+            FormatCodeTokenKind.StructureCode,
+            "[Paragraph Break]\n",
+            paragraphEnd,
+            nextStart,
+            new RichTextRange(paragraphEnd, nextStart),
+            FormatCodeMappingMode.Expanded,
+            StructureDescriptor(
+                FormatCodeProperty.ParagraphBreak,
+                new RichTextRange(paragraphEnd, nextStart)));
+    }
+
+    private static DocumentTable? FindTableStartingAt(IReadOnlyList<DocumentTable> tables, int paragraphIndex, int endParagraph)
+    {
+        for (int i = 0; i < tables.Count; i++)
+        {
+            DocumentTable candidate = tables[i];
+            if (candidate.ParagraphIndex == paragraphIndex && candidate.ParagraphCount > 0 && candidate.ParagraphIndex < endParagraph)
+                return candidate;
+        }
+        return null;
+    }
+
+    private static void EmitTable(
+        ProjectionBuilder builder,
+        RichTextDocument document,
+        DocumentTable table,
+        int maxParagraph,
+        Dictionary<int, List<int>> shapeIndices,
+        TableCounter tableCounter,
+        CancellationToken cancellationToken)
+    {
+        int tableEnd = Math.Min(table.ParagraphEnd, maxParagraph);
+        int tableNumber = tableCounter.Next();
+        RichTextPosition tableStart = new(table.ParagraphIndex, 0);
+        int lastPara = Math.Max(table.ParagraphIndex, tableEnd - 1);
+        RichTextPosition tableEndPos = new(lastPara, document.Paragraphs[lastPara].Length);
+        var tableRange = new RichTextRange(tableStart, tableEndPos);
+
+        string tblDef = FormatTableDefTag(table, tableNumber, builder.Options);
+        builder.AddToken(
+            FormatCodeTokenKind.StructureCode,
+            tblDef,
+            tableStart,
+            tableStart,
+            tableRange,
+            FormatCodeMappingMode.Boundary);
+        builder.AddToken(
+            FormatCodeTokenKind.StructureCode,
+            "\n",
+            tableStart,
+            tableStart,
+            tableRange,
+            FormatCodeMappingMode.Boundary);
+
+        if (!IsWellFormedTable(table, maxParagraph))
+        {
+            EmitParagraphRange(builder, document, [], table.ParagraphIndex, tableEnd, shapeIndices, tableCounter, cancellationToken);
+            builder.AddToken(
+                FormatCodeTokenKind.StructureCode,
+                "[Table Off]",
+                tableEndPos,
+                tableEndPos,
+                tableRange,
+                FormatCodeMappingMode.Boundary);
+            return;
+        }
+
+        RichTextPosition currentPosition = tableStart;
+        for (int rowIndex = 0; rowIndex < table.Rows.Count; rowIndex++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            TableRow row = table.Rows[rowIndex];
+            RichTextRange rowRange = ComputeRowRange(document, row, currentPosition);
+
+            if (rowIndex > 0)
+            {
+                RichTextPosition nextRowStart = FindRowFirstPosition(row, currentPosition);
+                if (nextRowStart > currentPosition)
+                {
+                    builder.AddToken(
+                        FormatCodeTokenKind.StructureCode,
+                        "\n",
+                        currentPosition,
+                        nextRowStart,
+                        new RichTextRange(currentPosition, nextRowStart),
+                        FormatCodeMappingMode.Expanded);
+                    currentPosition = nextRowStart;
+                }
+                else
+                {
+                    builder.AddToken(
+                        FormatCodeTokenKind.StructureCode,
+                        "\n",
+                        currentPosition,
+                        currentPosition,
+                        rowRange,
+                        FormatCodeMappingMode.Boundary);
+                }
+            }
+
+            builder.AddToken(
+                FormatCodeTokenKind.StructureCode,
+                FormatRowTag(row),
+                currentPosition,
+                currentPosition,
+                rowRange,
+                FormatCodeMappingMode.Boundary);
+
+            foreach (TableCell cell in row.Cells)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (cell.IsRowSpanContinuation)
+                    continue;
+
+                RichTextRange cellRange = ComputeCellRange(document, cell, currentPosition);
+                string cellTag = FormatCellTag(cell);
+                if (cell.ParagraphCount > 0)
+                {
+                    RichTextPosition cellStart = new(cell.ParagraphIndex, 0);
+                    if (cellStart > currentPosition)
+                    {
+                        builder.AddToken(
+                            FormatCodeTokenKind.StructureCode,
+                            cellTag,
+                            currentPosition,
+                            cellStart,
+                            cellRange,
+                            FormatCodeMappingMode.Expanded);
+                        currentPosition = cellStart;
+                    }
+                    else
+                    {
+                        builder.AddToken(
+                            FormatCodeTokenKind.StructureCode,
+                            cellTag,
+                            currentPosition,
+                            currentPosition,
+                            cellRange,
+                            FormatCodeMappingMode.Boundary);
+                    }
+
+                    EmitParagraphRange(
+                        builder,
+                        document,
+                        cell.Tables,
+                        cell.ParagraphIndex,
+                        cell.ParagraphEnd,
+                        shapeIndices,
+                        tableCounter,
+                        cancellationToken);
+
+                    int cellLastPara = cell.ParagraphEnd - 1;
+                    currentPosition = new RichTextPosition(cellLastPara, document.Paragraphs[cellLastPara].Length);
+                }
+                else
+                {
+                    builder.AddToken(
+                        FormatCodeTokenKind.StructureCode,
+                        cellTag,
+                        currentPosition,
+                        currentPosition,
+                        cellRange,
+                        FormatCodeMappingMode.Boundary);
+                }
+            }
+        }
+
+        builder.AddToken(
+            FormatCodeTokenKind.StructureCode,
+            "[Table Off]",
+            currentPosition,
+            currentPosition,
+            tableRange,
+            FormatCodeMappingMode.Boundary);
+    }
+
+    private static bool IsWellFormedTable(DocumentTable table, int maxParagraph)
+    {
+        if (table.ParagraphCount <= 0 || table.ParagraphEnd > maxParagraph || table.Rows.Count == 0)
+            return false;
+
+        int expected = table.ParagraphIndex;
+        foreach (TableRow row in table.Rows)
+        {
+            foreach (TableCell cell in row.Cells)
+            {
+                if (cell.IsRowSpanContinuation)
+                {
+                    if (cell.ParagraphCount != 0)
+                        return false;
+                    continue;
+                }
+                if (cell.ParagraphIndex != expected)
+                    return false;
+                expected += cell.ParagraphCount;
+            }
+        }
+        return expected == table.ParagraphEnd;
+    }
+
+    private static RichTextPosition FindRowFirstPosition(TableRow row, RichTextPosition fallback)
+    {
+        foreach (TableCell cell in row.Cells)
+        {
+            if (!cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
+            {
+                var start = new RichTextPosition(cell.ParagraphIndex, 0);
+                return start > fallback ? start : fallback;
+            }
+        }
+        return fallback;
+    }
+
+    private static RichTextRange ComputeRowRange(RichTextDocument document, TableRow row, RichTextPosition fallback)
+    {
+        int firstPara = -1;
+        int lastPara = -1;
+        foreach (TableCell cell in row.Cells)
+        {
+            if (cell.IsRowSpanContinuation || cell.ParagraphCount <= 0)
+                continue;
+            if (firstPara < 0)
+                firstPara = cell.ParagraphIndex;
+            lastPara = cell.ParagraphEnd - 1;
+        }
+
+        if (firstPara < 0)
+            return RichTextRange.Caret(fallback);
+        return new RichTextRange(
+            new RichTextPosition(firstPara, 0),
+            new RichTextPosition(lastPara, document.Paragraphs[lastPara].Length));
+    }
+
+    private static RichTextRange ComputeCellRange(RichTextDocument document, TableCell cell, RichTextPosition fallback)
+    {
+        if (cell.ParagraphCount <= 0)
+            return RichTextRange.Caret(fallback);
+        int lastPara = cell.ParagraphEnd - 1;
+        return new RichTextRange(
+            new RichTextPosition(cell.ParagraphIndex, 0),
+            new RichTextPosition(lastPara, document.Paragraphs[lastPara].Length));
+    }
+
+    private static string FormatTableDefTag(DocumentTable table, int tableNumber, FormatCodeProjectionOptions options)
+    {
+        int columnCount = table.ColumnWidths.Count;
+        foreach (TableRow row in table.Rows)
+        {
+            foreach (TableCell cell in row.Cells)
+                columnCount = Math.Max(columnCount, cell.ColumnIndex + cell.ColumnSpan);
+        }
+
+        string id = !string.IsNullOrWhiteSpace(table.Name)
+            ? $"\"{EscapeQuoted(SingleLine(table.Name.Trim()), options)}\""
+            : ToRomanNumeral(tableNumber);
+
+        var sb = new StringBuilder();
+        sb.Append("[Table Def:").Append(id).Append(';').Append(columnCount.ToString(CultureInfo.InvariantCulture));
+        if (table.ColumnWidths.Count > 0)
+        {
+            for (int col = 0; col < columnCount; col++)
+            {
+                sb.Append(',');
+                if (col < table.ColumnWidths.Count && table.ColumnWidths[col] > 0 && double.IsFinite(table.ColumnWidths[col]))
+                    sb.Append(FormatDimension(table.ColumnWidths[col])).Append("pt");
+                else
+                    sb.Append("auto");
+            }
+        }
+
+        if (table.WidthPercent is double widthPercent)
+            sb.Append(";width=").Append(FormatDimension(widthPercent)).Append('%');
+        else if (table.PreferredWidth is double preferredWidth &&
+                 (table.ColumnWidths.Count == 0 || Math.Abs(preferredWidth - table.TotalWidth) > 0.01))
+            sb.Append(";width=").Append(FormatDimension(preferredWidth)).Append("pt");
+
+        if (table.Alignment != TableAlignment.Start)
+        {
+            string align = table.Alignment switch
+            {
+                TableAlignment.None => "NONE",
+                TableAlignment.Center => "CENTER",
+                TableAlignment.End => "END",
+                TableAlignment.Inside => "INSIDE",
+                TableAlignment.Outside => "OUTSIDE",
+                _ => ((int)table.Alignment).ToString(CultureInfo.InvariantCulture),
+            };
+            sb.Append(";align=").Append(align);
+        }
+
+        if (table.LeftIndent != 0)
+            sb.Append(";indent=").Append(FormatDimension(table.LeftIndent)).Append("pt");
+        if (table.IsFloating)
+            sb.Append(";floating");
+        if (table.PageBreakBefore)
+            sb.Append(";page-break");
+
+        sb.Append(']');
+        return sb.ToString();
+    }
+
+    private static string FormatRowTag(TableRow row) => (row.IsHeader, row.IsHidden) switch
+    {
+        (false, false) => "[TRow]",
+        (true, false) => "[TRow header]",
+        (false, true) => "[TRow hidden]",
+        (true, true) => "[TRow header hidden]",
+    };
+
+    private static string FormatCellTag(TableCell cell) =>
+        cell.ColumnSpan <= 1 && cell.RowSpan <= 1
+            ? "[TCell]"
+            : FormattableString.Invariant($"[TCell span={cell.ColumnSpan}×{cell.RowSpan}]");
+
+    private static string ToRomanNumeral(int number)
+    {
+        if (number <= 0 || number >= 4000)
+            return number.ToString(CultureInfo.InvariantCulture);
+
+        var sb = new StringBuilder();
+        int remaining = number;
+        foreach ((int value, string symbol) in RomanNumerals)
+        {
+            while (remaining >= value)
+            {
+                sb.Append(symbol);
+                remaining -= value;
+            }
+        }
+        return sb.ToString();
+    }
 
     private static FormatCodeTokenEditDescriptor StructureDescriptor(
         FormatCodeProperty property,

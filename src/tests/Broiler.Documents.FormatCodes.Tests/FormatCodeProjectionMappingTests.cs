@@ -127,4 +127,82 @@ public sealed class FormatCodeProjectionMappingTests
         Assert.Equal(secondStart, boundary.SourceAfter);
         Assert.NotNull(boundary.AffectedRange);
     }
+
+    [Fact]
+    public void Table_Projection_Preserves_Valid_Mappings_And_Both_Affinities()
+    {
+        RichTextDocument document = RichTextDocument.FromParagraphs([
+            RichTextParagraph.Plain("Intro"),
+            RichTextParagraph.Create("A1", new InlineStyle { Bold = true }),
+            RichTextParagraph.Empty,
+            RichTextParagraph.Plain("Nested"),
+            RichTextParagraph.Plain("B2"),
+            RichTextParagraph.Plain("After"),
+        ]).WithTables([
+            new DocumentTable(
+                1,
+                4,
+                [
+                    new TableRow([new TableCell(1, 1, 0), new TableCell(2, 1, 1)]),
+                    new TableRow([
+                        new TableCell(3, 1, 0, tables: [
+                            new DocumentTable(3, 1, [new TableRow([new TableCell(3, 1, 0)])], [40]),
+                        ]),
+                        new TableCell(4, 1, 1),
+                    ]),
+                ],
+                [80, 80]),
+        ]);
+
+        FormatCodeProjection projection = FormatCodeProjector.Project(
+            document, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(projection.Text, string.Concat(projection.Tokens.Select(t => t.DisplayText)));
+
+        for (int offset = 0; offset <= projection.Text.Length; offset++)
+        {
+            FormatCodeMappedPosition mapped = projection.MapProjectedOffset(offset);
+            Assert.True(document.IsValid(mapped.DocumentPosition), $"Projected offset {offset} was invalid.");
+        }
+
+        for (int p = 0; p < document.ParagraphCount; p++)
+        {
+            for (int o = 0; o <= document.Paragraphs[p].Length; o++)
+            {
+                RichTextPosition position = document.PositionAt(p, o);
+                var expected = new List<FormatCodeCaret>();
+                for (int i = 0; i < projection.Tokens.Count; i++)
+                {
+                    FormatCodeToken token = projection.Tokens[i];
+                    if (token.SourceBefore == position)
+                        expected.Add(new FormatCodeCaret(i, 0, FormatCodeBoundaryAffinity.Before));
+                    if (token.SourceAfter == position)
+                        expected.Add(new FormatCodeCaret(i, token.ProjectedLength, FormatCodeBoundaryAffinity.After));
+                    if (token.Kind == FormatCodeTokenKind.Text &&
+                        document.ParagraphIndexAt(position) == document.ParagraphIndexAt(token.SourceBefore) &&
+                        document.OffsetAt(position) > document.OffsetAt(token.SourceBefore) &&
+                        document.OffsetAt(position) < document.OffsetAt(token.SourceAfter))
+                    {
+                        int relative = document.OffsetAt(position) - document.OffsetAt(token.SourceBefore);
+                        expected.Add(new FormatCodeCaret(i, relative, FormatCodeBoundaryAffinity.Before));
+                    }
+                }
+
+                var sorted = expected.OrderBy(projection.GetProjectedOffset).ThenBy(c => c.TokenIndex).ToArray();
+                Assert.NotEmpty(sorted);
+                Assert.Equal(sorted[0], projection.MapDocumentPosition(position, FormatCodeBoundaryAffinity.Before));
+                if (expected.Any(c => c.BoundaryAffinity == FormatCodeBoundaryAffinity.After || c.OffsetWithinToken == 0))
+                {
+                    FormatCodeCaret after = projection.MapDocumentPosition(position, FormatCodeBoundaryAffinity.After);
+                    Assert.Equal(projection.GetProjectedOffset(sorted[^1]), projection.GetProjectedOffset(after));
+                }
+            }
+        }
+
+        FormatCodeToken tblDef = Assert.Single(projection.Tokens, t => t.DisplayText.StartsWith("[Table Def:I;", StringComparison.Ordinal));
+        Assert.Equal(new RichTextRange(document.PositionAt(1, 0), document.PositionAt(4, 2)), tblDef.AffectedRange);
+
+        FormatCodeToken secondRow = projection.Tokens.Where(t => t.DisplayText == "[TRow]").ElementAt(1);
+        Assert.Equal(new RichTextRange(document.PositionAt(3, 0), document.PositionAt(4, 2)), secondRow.AffectedRange);
+    }
 }
