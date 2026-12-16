@@ -1,3 +1,5 @@
+using Broiler.Graphics.Color;
+
 namespace Broiler.Documents.Pagination.Tests;
 
 /// <summary>
@@ -70,6 +72,39 @@ public sealed class DocumentLayoutHiddenParagraphTests
 
         Assert.Equal(plain.Cells[0].Bounds.Height, page.Cells[0].Bounds.Height, 3);
     }
+
+    [Fact]
+    public void An_Object_Anchored_In_A_Wholly_Hidden_Paragraph_Is_Hidden_With_It()
+    {
+        // tdf119800.docx: a text box anchored in an empty paragraph whose mark is
+        // hidden. LibreOffice draws neither the box nor room for the paragraph,
+        // and the text after it is not wrapped around the box.
+        RichTextParagraph emptyHidden = RichTextParagraph.Plain("").WithMarkStyle(Hidden);
+        var box = new DocumentShape(1, 0, 10, 150, 80, fill: ShapeFill.Solid(BColor.Red), wrap: ShapeWrap.Square);
+
+        LayoutResult with = Layout(RichTextDocument.FromParagraphs([Line("a"), emptyHidden, Line("b")]).WithShapes([box]));
+        LayoutResult without = Layout(RichTextDocument.FromParagraphs([Line("a"), Line("b")]));
+
+        LayoutPage page = Assert.Single(with.Pages);
+        Assert.Empty(page.Shapes);
+        Assert.Equal(TopOf(without, 1), TopOf(with, 2), 3);
+        Assert.Equal(
+            without.Pages[0].Lines.First(line => line.ParagraphIndex == 1).Pieces[0].X,
+            page.Lines.First(line => line.ParagraphIndex == 2).Pieces[0].X, 3);
+    }
+
+    [Fact]
+    public void A_Hidden_Paragraph_Holding_An_Object_As_A_Character_Keeps_Its_Objects()
+    {
+        RichTextParagraph emptyHidden = RichTextParagraph.Plain("").WithMarkStyle(Hidden);
+        var picture = new DocumentShape(1, 0, 0, 40, 20, fill: ShapeFill.Solid(BColor.Red)) { IsAsCharacter = true };
+        var box = new DocumentShape(1, 0, 10, 40, 20, fill: ShapeFill.Solid(BColor.Red));
+
+        LayoutResult result = Layout(RichTextDocument.FromParagraphs([Line("a"), emptyHidden, Line("b")]).WithShapes([picture, box]));
+
+        Assert.Equal(2, Assert.Single(result.Pages).Shapes.Count);
+    }
+
     [Fact]
     public void Paragraphs_Whose_Marks_Are_Hidden_Are_Set_With_The_Next_On_One_Line()
     {
