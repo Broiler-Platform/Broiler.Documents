@@ -113,6 +113,14 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     private (double Header, double Footer) _bandSpacing;
     private PageFrame? _frame;
     private IReadOnlyList<DocumentShape> _documentShapes = [];
+    // The box each shape set as a character takes in its line, made once so
+    // the shape finds the box it was given wherever its line is placed.
+    private readonly Dictionary<ShapeCharacterSlot, InlineImage> _slotBoxes = new(ReferenceEqualityComparer.Instance);
+    // The shapes set as characters in the running band being composed, and the
+    // off-body depth its paragraphs are composed at: a note's or a shape's own
+    // text, composed deeper, holds none of them.
+    private IReadOnlyList<DocumentShape>? _bandShapes;
+    private int _bandShapesDepth;
     private ShapeFill? _background;
     private DocumentStyleDefaults _styleDefaults = DocumentStyleDefaults.Default;
     private TextWrapExclusions _wrap = new();
@@ -322,6 +330,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         _verticalWriting = document.PageGeometry?.VerticalWriting == true;
         bool IsHidden(int index) => DocumentSection.Containing(document.Sections, index)?.Hidden == true;
         _documentShapes = document.Shapes.Where(shape => !IsHidden(shape.ParagraphIndex)).ToArray();
+        _slotBoxes.Clear();
         ILookup<int, DocumentShape> shapesByAnchor = _documentShapes.ToLookup(shape => shape.ParagraphIndex);
         _background = document.PageBackground;
         _styleDefaults = document.StyleDefaults;
@@ -2763,7 +2772,12 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             {
                 top = anchorLine.Top - Math.Max(0, bandParagraphs[shape.ParagraphIndex].Style.SpacingBefore) + fromParagraph;
             }
-            var bounds = _asCharLines.TryGetValue(shape, out LayoutLine? line)
+            BPoint? slotCorner = SlotCorner(shape, bandLines ?? []);
+            if (shape.CharacterSlot is not null && slotCorner is null && bandLines is not null)
+                continue;
+            var bounds = slotCorner is BPoint corner
+                ? new BRect(corner.X + shape.OffsetX, corner.Y + shape.OffsetY, BoxWidth(shape), BoxHeight(shape))
+                : _asCharLines.TryGetValue(shape, out LayoutLine? line)
                 ? new BRect(line.TextAreaLeft, line.Top, BoxWidth(shape), BoxHeight(shape))
                 : new BRect(
                 setup.ContentLeftPoints + (shape.FitsText ? shape.OffsetX + (shape.Width - BoxWidth(shape)) / 2 : shape.OffsetX),
@@ -2853,6 +2867,15 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             };
             var bounds = new BRect(area.Left + offset, shape.TopOnPage(anchorTop),
                 BoxWidth(shape), BoxHeight(shape));
+            // A shape set as a character is drawn where its box landed in its
+            // line, and on no page its box is not on: a paragraph that runs on
+            // to the next page carries it there if its line goes.
+            if (shape.CharacterSlot is not null && !shape.IsPageAnchored)
+            {
+                if (SlotCorner(shape, sourceLines) is not BPoint corner)
+                    continue;
+                bounds = new BRect(corner.X + shape.OffsetX, corner.Y + shape.OffsetY, bounds.Width, bounds.Height);
+            }
             // A turned shape set as a character stands in its line by the box
             // round it as turned (tdf70838.odt). It is drawn turned about its
             // top left corner, so that corner moves to put the box in place.
@@ -5045,12 +5068,15 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         double left, double width, out List<LayoutCell> cells, IReadOnlyList<DocumentShape>? shapes = null)
     {
         _offBody++;
+        (IReadOnlyList<DocumentShape>? outerShapes, int outerDepth) = (_bandShapes, _bandShapesDepth);
+        (_bandShapes, _bandShapesDepth) = (shapes, _offBody);
         try
         {
             return ComposeRunningCore(paragraphs, tables, setup, left, width, out cells, shapes ?? []);
         }
         finally
         {
+            (_bandShapes, _bandShapesDepth) = (outerShapes, outerDepth);
             _offBody--;
         }
     }
@@ -5335,7 +5361,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         }
 
         List<LayoutToken> tokens = Tokenize(paragraph, dropPieces is null ? 0 : dropCap!.Value.Length,
-            sourceBase: sourceBase, sourceText: sourceText, retainSource: retainSource);
+            sourceBase: sourceBase, sourceText: sourceText, retainSource: retainSource,
+            slots: SlotsIn(paragraphIndex, sourceBase, paragraph.Length));
         List<int>? rowStarts = retainSource ? [] : null;
         bool shrinks = _styleDefaults.ShrinksJustifiedLines && style.Alignment == TextAlignment.Justify;
         var bands = new List<TextBand>();
@@ -5844,13 +5871,15 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// between them would be a break in the middle of a word.
     /// </summary>
     private List<LayoutToken> Tokenize(RichTextParagraph paragraph, int start = 0, int end = int.MaxValue,
-        int sourceBase = 0, string? sourceText = null, bool retainSource = false)
+        int sourceBase = 0, string? sourceText = null, bool retainSource = false,
+        IReadOnlyList<(int Offset, ShapeCharacterSlot Slot)>? slots = null)
     {
         var tokens = new List<LayoutToken>();
         string original = sourceText ?? paragraph.Text;
         int[]? clusterStarts = retainSource ? StringInfo.ParseCombiningCharacters(original) : null;
         LayoutToken? word = null;
         int offset = 0;
+        int nextSlot = 0;
 
         foreach (StyleRun run in paragraph.Runs)
         {
@@ -5869,6 +5898,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             string text = paragraph.Text.Substring(from, length);
             int runStart = from;
             offset += run.Length;
+            AddSlotsBefore(runStart);
             if (run.Style.Hidden)
                 continue;
 
@@ -5893,6 +5923,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             {
                 _cancellationToken.ThrowIfCancellationRequested();
                 int fragmentStart = at;
+                AddSlotsBefore(fragmentStart);
                 at += forcedBreak || image || tab ? 1 : fragment.Length;
                 if (forcedBreak)
                 {
@@ -5987,10 +6018,30 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             }
         }
 
+        AddSlotsBefore(int.MaxValue);
         if (word is not null)
             tokens.Add(word);
 
         return tokens;
+
+        // A shape set as a character takes a box of its size where it stands,
+        // held to the word before it as a picture is. The box is no character
+        // of the text, so it maps to no source offset. A slot inside a word
+        // waits for the word's end.
+        void AddSlotsBefore(int position)
+        {
+            while (slots is not null && nextSlot < slots.Count && slots[nextSlot].Offset <= position)
+            {
+                (int slotOffset, ShapeCharacterSlot slot) = slots[nextSlot++];
+                InlineStyle style = (paragraph.Length > 0
+                    ? RunStyleAt(paragraph, Math.Min(slotOffset, paragraph.Length - 1))
+                    : paragraph.MarkStyle) with { Image = SlotBox(slot), Note = null, Hidden = false };
+                word ??= LayoutToken.Empty();
+                word.Add(MakeImagePiece(style));
+                tokens.Add(word);
+                word = null;
+            }
+        }
 
         void MapAtomic(LayoutPiece piece, int offset)
         {
@@ -6308,6 +6359,72 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         }
         double ascent = font.Size * 0.8;
         return (ascent, Math.Max(0, BTextMeasurer.GetLineHeight(font) - ascent), 0);
+    }
+
+    /// <summary>
+    /// The slots of the shapes set as characters in the paragraph composed as
+    /// <paramref name="paragraphIndex"/>, in text order, each at its offset in
+    /// the text composed: a continuation starting at <paramref name="sourceBase"/>
+    /// holds those from there on. Body paragraphs hold the body's shapes; while
+    /// a running band is composed, its paragraphs (numbered below zero on the
+    /// paragraph path) hold the band's.
+    /// </summary>
+    private List<(int Offset, ShapeCharacterSlot Slot)>? SlotsIn(int paragraphIndex, int sourceBase, int length)
+    {
+        IReadOnlyList<DocumentShape>? shapes;
+        int index;
+        if (_offBody == 0 && paragraphIndex >= 0)
+            (shapes, index) = (_documentShapes, paragraphIndex);
+        else if (_bandShapes is not null && _offBody == _bandShapesDepth)
+            (shapes, index) = (_bandShapes, paragraphIndex >= 0 ? paragraphIndex : -1 - paragraphIndex);
+        else
+            return null;
+
+        List<(int Offset, ShapeCharacterSlot Slot)>? slots = null;
+        foreach (DocumentShape shape in shapes)
+        {
+            if (shape.CharacterSlot is not ShapeCharacterSlot slot || shape.ParagraphIndex != index ||
+                shape.IsPageAnchored || slot.Width <= 0 || slot.Height <= 0 || slot.Offset < sourceBase ||
+                (slots is not null && slots.Exists(entry => ReferenceEquals(entry.Slot, slot))))
+                continue;
+            (slots ??= []).Add((Math.Min(slot.Offset - sourceBase, length), slot));
+        }
+
+        // Stable, so slots at one offset keep the order they were read in.
+        return slots?.OrderBy(entry => entry.Offset).ToList();
+    }
+
+    /// <summary>
+    /// The box a slot takes in its line: a picture of the slot's size that
+    /// draws nothing, so the line breaks, aligns and grows about it as it does
+    /// about a picture, and the shape draws over it.
+    /// </summary>
+    private InlineImage SlotBox(ShapeCharacterSlot slot)
+    {
+        if (!_slotBoxes.TryGetValue(slot, out InlineImage? box))
+        {
+            box = InlineImage.CreateMissingPayload(slot.Width, slot.Height, marked: false);
+            _slotBoxes[slot] = box;
+        }
+
+        return box;
+    }
+
+    /// <summary>
+    /// Where the box of <paramref name="shape"/>'s slot landed among
+    /// <paramref name="lines"/>: its top left corner on the page. Null for a
+    /// shape with no slot, and for one whose box is on no line here.
+    /// </summary>
+    private BPoint? SlotCorner(DocumentShape shape, IReadOnlyList<LayoutLine> lines)
+    {
+        if (shape.CharacterSlot is not ShapeCharacterSlot slot || !_slotBoxes.TryGetValue(slot, out InlineImage? box))
+            return null;
+
+        foreach (LayoutLine line in lines)
+            foreach (LayoutPiece piece in line.Pieces)
+                if (ReferenceEquals(piece.Image, box))
+                    return new BPoint(piece.X, line.Top + line.Baseline - piece.Ascent);
+        return null;
     }
 
     private LayoutPiece MakeImagePiece(InlineStyle style)
