@@ -451,6 +451,74 @@ public sealed class DocumentPagePainter
     }
 
     /// <summary>
+    /// Paints an inline WordArt string (<see cref="InlineImage.WordArt"/>) into
+    /// its box as LibreOffice's Fontwork fits a VML text path to its shape
+    /// (EnhancedCustomShapeFontWork): the lines are set one em apart, each
+    /// line's ink is stretched to the width of the widest, and the ink of all
+    /// the lines is then carried point by point into the envelope
+    /// (<see cref="InlineWordArt.Map"/>), so a slanted envelope shears the
+    /// glyphs with its edges. False, with nothing drawn, when the glyphs'
+    /// outlines are not known.
+    /// </summary>
+    private bool DrawWordArt(BRenderList list, InlineWordArt wordArt, BRect box)
+    {
+        if (box.Width <= 0 || box.Height <= 0 || wordArt.Lines.Count == 0 ||
+            _settings.TextMeasurer is not Fonts.PaginationFontAdapter adapter ||
+            adapter.FontService.ResolveFace(wordArt.FontFamily, wordArt.Bold, wordArt.Italic) is not { TrueType: { } font } face ||
+            face.UnitsPerEm <= 0)
+            return false;
+
+        // Set at one unit per em; the fit scales the size away.
+        const double size = 1;
+        double scale = size / face.UnitsPerEm;
+        var lines = new List<(List<BPoint[]> Contours, double Left, double Right)>();
+        double top = double.PositiveInfinity, bottom = double.NegativeInfinity;
+        for (int index = 0; index < wordArt.Lines.Count; index++)
+        {
+            List<BPoint[]> contours = [];
+            double left = double.PositiveInfinity, right = double.NegativeInfinity, x = 0, baseline = index * size;
+            foreach (Rune scalar in wordArt.Lines[index].EnumerateRunes())
+            {
+                foreach (var contour in font.GetGlyphContours(font.GetGlyphIndex(scalar.Value)))
+                {
+                    BPoint[] points = [.. contour.Select(point => new BPoint(x + point.X * scale, baseline - point.Y * scale))];
+                    foreach (BPoint point in points)
+                    {
+                        left = Math.Min(left, point.X);
+                        right = Math.Max(right, point.X);
+                        top = Math.Min(top, point.Y);
+                        bottom = Math.Max(bottom, point.Y);
+                    }
+                    if (points.Length > 2)
+                        contours.Add(points);
+                }
+                x += face.GetAdvancePoints(scalar.ToString(), size);
+            }
+            if (contours.Count > 0)
+                lines.Add((contours, left, right));
+        }
+        if (lines.Count == 0 || bottom - top <= 0)
+            return false;
+
+        List<BPoint[]> mapped = [];
+        foreach ((List<BPoint[]> contours, double left, double right) in lines)
+        {
+            double width = right - left;
+            foreach (BPoint[] contour in contours)
+            {
+                mapped.Add([.. contour.Select(point =>
+                {
+                    (double mappedX, double mappedY) = wordArt.Map(
+                        width > 0 ? (point.X - left) / width : 0, (point.Y - top) / (bottom - top), box.Width, box.Height);
+                    return new BPoint(box.Left + mappedX, box.Top + mappedY);
+                })]);
+            }
+        }
+        FillContours(list, mapped, wordArt.Fill);
+        return true;
+    }
+
+    /// <summary>
     /// Paints a box with no breadth as the rule its outline makes: a filled band
     /// of Word's default line width, centred on the box's one edge.
     /// </summary>
@@ -1509,7 +1577,9 @@ public sealed class DocumentPagePainter
 
             if (piece.IsImage)
             {
-                DrawImage(list, piece, baseline, resolveImage);
+                if (piece.Image!.WordArt is not { } wordArt ||
+                    !DrawWordArt(list, wordArt, new BRect(piece.X, baseline - piece.Ascent, piece.Width, piece.Ascent)))
+                    DrawImage(list, piece, baseline, resolveImage);
                 continue;
             }
 
