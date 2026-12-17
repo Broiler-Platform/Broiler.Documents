@@ -1522,7 +1522,11 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                             document.Paragraphs[paragraphIndex - 1].Style.KeepWithNext;
                         // A kept table longer than a page still starts on a new
                         // one, as Word and LibreOffice place it (tdf119054.docx).
-                        if (y + required > contentBottom &&
+                        // Writer's own keep does not move one longer than a
+                        // page: that one splits where it is (tdf34957.odt).
+                        bool splitsWhereItIs = _styleDefaults.KeptTablesSplitWhereTheyStart &&
+                            totalTableHeight > contentBottom - pageTop;
+                        if (y + required > contentBottom && !splitsWhereItIs &&
                             ColumnHasContent() && (!keptWithPrevious || table.KeepTogether))
                         {
                             regionUnbalanced = true;

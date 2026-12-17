@@ -319,6 +319,22 @@ public sealed record DocumentStyleDefaults
     public bool ColumnBreaksNeedColumns { get; init; }
 
     /// <summary>
+    /// Whether a table that keeps with the next paragraph and is longer than a
+    /// page splits where it starts instead of moving on to a new page; only
+    /// its last part keeps with the paragraph.
+    /// </summary>
+    /// <remarks>
+    /// tdf#34957 dropped Writer's old rule that a kept table never splits,
+    /// which pushed every long one onto a new page: now a table that needs
+    /// more than a page stays under the paragraph before it (tdf34957.odt),
+    /// while one that fits a page still moves on whole to keep with the
+    /// paragraph after it (tdf91083.odt). Word, and Writer's emulation of it
+    /// for a table whose every row keeps, move even a long table on first
+    /// (tdf119054.docx); this is set by the ODT reader only.
+    /// </remarks>
+    public bool KeptTablesSplitWhereTheyStart { get; init; }
+
+    /// <summary>
     /// The space a block that asks for <paramref name="spaceAbove"/> opens
     /// with below one that left <paramref name="spaceBelowPrevious"/> beneath
     /// it, which the caller has already added.
