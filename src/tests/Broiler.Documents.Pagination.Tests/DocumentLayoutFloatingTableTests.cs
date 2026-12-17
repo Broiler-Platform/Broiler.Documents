@@ -135,6 +135,49 @@ public sealed class DocumentLayoutFloatingTableTests
         Assert.All(LinesStarting(page, "Inline", document), line => Assert.True(line.Top >= floatBottom - 0.001));
     }
 
+    [Theory]
+    [InlineData(200, true)]
+    [InlineData(300, false)]
+    public void An_Inline_Table_That_Fits_Beside_A_Floating_One_Placed_From_The_Left_Stands_To_Its_Right(double inlineWidth, bool beside)
+    {
+        // tdf134227.docx: Writer shifts an inline table right of the floating
+        // table it meets when it fits between the floating table's edge and
+        // the right margin, and stands it the floating table's distance from
+        // text off that edge; one that does not fit moves down past it.
+        var position = new TablePosition(TableAnchor.Margin, 10, TableAnchor.Text, 0, RightFromText: 9);
+        var paragraphs = new List<RichTextParagraph>
+        {
+            RichTextParagraph.Plain("Float 0"),
+            RichTextParagraph.Plain("Float 1"),
+            RichTextParagraph.Plain("Inline 0"),
+            RichTextParagraph.Plain("Inline 1"),
+        };
+        DocumentTable floating = new(0, 2,
+            [new TableRow([new TableCell(0, 1, 0)]), new TableRow([new TableCell(1, 1, 0)])], [200.0], position: position);
+        DocumentTable inline = new(2, 2,
+            [new TableRow([new TableCell(2, 1, 0)]), new TableRow([new TableCell(3, 1, 0)])], [inlineWidth]);
+        RichTextDocument document = RichTextDocument.FromParagraphs(paragraphs).WithTables([floating, inline]);
+
+        LayoutPage page = Assert.Single(Layout(document).Pages);
+
+        // The floating table stands 10 points into the margin box, 200 wide.
+        LayoutLine float1 = LinesStarting(page, "Float 1", document).Single();
+        LayoutLine inline0 = LinesStarting(page, "Inline 0", document).Single();
+        if (beside)
+        {
+            Assert.Equal(82, page.Cells.Min(cell => cell.Bounds.Left), 3);
+            Assert.Equal(72, inline0.Top, 3);
+            Assert.All(page.Cells.Where(cell => cell.Bounds.Left > 82 + 1),
+                cell => Assert.Equal(82 + 200 + 9, cell.Bounds.Left, 3));
+        }
+        else
+        {
+            Assert.True(inline0.Top >= float1.Top + float1.Height - 0.001);
+            Assert.All(page.Cells.Where(cell => cell.Bounds.Top >= inline0.Top - 1),
+                cell => Assert.Equal(72, cell.Bounds.Left, 3));
+        }
+    }
+
     [Fact]
     public void A_Floating_Table_Taller_Than_The_Room_Left_Continues_At_The_Top_Of_The_Next_Page()
     {

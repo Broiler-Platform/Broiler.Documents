@@ -581,6 +581,10 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         var floatBoxes = new List<FloatBox>();
         var pageFloatingTables = new List<LayoutFloatingTable>();
         var floatCarry = new Queue<FloatCarry>();
+        // How far right of its place a table in the flow stands on this page,
+        // beside a floating table (BelowFloats); its rows on a later page stand
+        // in their place again.
+        double tableAside = 0;
 
         bool ColumnHasContent() =>
             currentLines.Count > columnStart || (column == 0 && (regionTop > pageTop || floatBoxes.Count > 0 ||
@@ -1050,7 +1054,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 room >= MinimumWrapRoom ? ShapeWrap.Square : ShapeWrap.TopAndBottom,
                 position.AllowOverlap,
                 position.ZOrder,
-                position.BehindText);
+                position.BehindText,
+                position.HorizontalAlignment is TableAlignment.None or TableAlignment.Start ? left + width : null);
             floatBoxes.Add(box);
             if (!position.BehindText)
             {
@@ -1065,8 +1070,17 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         // past one (testInlineTableShiftDown) rather than drawing the two over
         // each other. The whole table moves, not the rows that meet it, so a
         // table is not cut in two around the one beside it.
-        double BelowFloats(double top, List<RowBox> rows, double shift)
+        //
+        // A floating table placed from the left is passed on its right instead
+        // when the table fits between it and the column's right edge: Writer
+        // shifts an inline table right of the split frame a floating table is
+        // imported as rather than down (SwTabFrame::CalcFlyOffsets, which
+        // measures the room from the frame's edge without its distance from
+        // text, then stands the table that distance off it; tdf134227.docx).
+        // aside is how far right that moves the table.
+        double BelowFloats(double top, List<RowBox> rows, double shift, out double aside)
         {
+            aside = 0;
             if (!rows.Any(row => row.Boxes.Count > 0))
                 return top;
 
@@ -1078,19 +1092,24 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             double left = rows.SelectMany(row => row.Boxes).Min(box => box.Left) + shift;
             double right = rows.SelectMany(row => row.Boxes).Max(box => box.Left + box.Width) + shift;
             double height = rows.Sum(row => row.Height);
+            double columnRight = setup.ContentLeftPoints + shift + columns.Width;
             for (int attempt = 0; attempt < 8; attempt++)
             {
                 double moved = top;
                 double bottom = Math.Min(top + height, contentBottom);
                 foreach (FloatBox box in floatBoxes)
                 {
-                    if (!box.BehindText && box.Left < right && box.Right > left && box.Top < bottom && box.Bottom > top)
+                    if (box.BehindText || !(box.Left < right + aside && box.Right > left + aside && box.Top < bottom && box.Bottom > top))
+                        continue;
+                    if (box.EdgeRight is double edge && edge + (right - left) <= columnRight + 0.01)
+                        aside = Math.Max(aside, box.Right - left);
+                    else
                         moved = Math.Max(moved, box.Bottom);
                 }
 
                 foreach (var shapeBox in wrappingShapes)
                 {
-                    if (shapeBox.Left < right && shapeBox.Right > left && shapeBox.Top < bottom && shapeBox.Bottom > top)
+                    if (shapeBox.Left < right + aside && shapeBox.Right > left + aside && shapeBox.Top < bottom && shapeBox.Bottom > top)
                         moved = Math.Max(moved, shapeBox.Bottom);
                 }
 
@@ -1098,6 +1117,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                     break;
 
                 top = moved;
+                aside = 0;
             }
 
             return top;
@@ -1313,7 +1333,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         {
             int linesFrom = currentLines.Count;
             int cellsFrom = currentCells.Count;
-            row.PlaceAt(y, columns.Offset(column), currentLines, currentCells, _paragraphTops);
+            row.PlaceAt(y, columns.Offset(column) + tableAside, currentLines, currentCells, _paragraphTops);
             TakeNotes(currentLines.Skip(linesFrom), row.CanSplit);
             if (region is not null && columns.Count > 1)
             {
@@ -1490,14 +1510,14 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 List<RowBox> composedRows = ComposeTable(table, document, setup, setup.ContentLeftPoints, columns.Width);
                 if (!setup.Continuous)
                     StackOversizedSpans(composedRows, table, HeaderRowCount(table), contentBottom - pageTop);
-                y = BelowFloats(y, composedRows, columns.Offset(column));
+                y = BelowFloats(y, composedRows, columns.Offset(column), out tableAside);
                 double totalTableHeight = composedRows.Sum(row => row.Height);
                 if (table.KeepTogether && !setup.Continuous && totalTableHeight <= contentBottom - pageTop && y + totalTableHeight > contentBottom && ColumnHasContent())
                 {
                     if (region is not null && columns.Count > 1)
                         regionUnbalanced = true;
                     BreakColumn();
-                    y = BelowFloats(y, composedRows, columns.Offset(column));
+                    y = BelowFloats(y, composedRows, columns.Offset(column), out tableAside);
                 }
                 if (table.KeepWithNext && region is not null && columns.Count > 1)
                     regionUnbalanced = true;
@@ -1551,6 +1571,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                         BreakPage();
                     else
                         BreakColumn();
+                    tableAside = 0;
                     if (inHeader || truncated || setup.Continuous)
                         return;
 
@@ -1685,6 +1706,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                         break;
                 }
 
+                tableAside = 0;
                 spacingAfterPrevious = table.SpacingAfter;
                 previousIsTable = true;
                 borderedAbove = null;
@@ -3889,7 +3911,12 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         }
     }
 
-    private readonly record struct FloatBox(double Top, double Bottom, double Left, double Right, ShapeWrap Wrap, bool AllowOverlap = true, int ZOrder = 0, bool BehindText = false);
+    /// <param name="EdgeRight">
+    /// The right edge of a floating table placed from the left, without its
+    /// distance from text: a table in the flow may stand beside it
+    /// (<c>BelowFloats</c>). Null for one placed otherwise.
+    /// </param>
+    private readonly record struct FloatBox(double Top, double Bottom, double Left, double Right, ShapeWrap Wrap, bool AllowOverlap = true, int ZOrder = 0, bool BehindText = false, double? EdgeRight = null);
 
     /// <summary>The rows of a floating table still to stand on the next page, and where across.</summary>
     private sealed record FloatCarry(List<RowBox> Rows, double Left, double Width, DocumentTable Table, ListNumberer HeaderStart, int RowOffset);
