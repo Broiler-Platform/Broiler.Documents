@@ -2898,8 +2898,17 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 TextAlignment.Right => area.Width - BoxWidth(shape),
                 _ => shape.FitsText ? shape.OffsetX + (shape.Width - BoxWidth(shape)) / 2 : shape.OffsetX,
             };
-            var bounds = new BRect(area.Left + offset, shape.TopOnPage(anchorTop),
-                BoxWidth(shape), BoxHeight(shape));
+            double top = shape.TopOnPage(anchorTop);
+            // An object in a table cell that does not follow the text flow is
+            // kept on its page: Writer moves it up until its foot is at the
+            // page's foot, and no higher than the page's top
+            // (SwAnchoredObjectPosition::ImplAdjustVertRelPos, bCheckBottom for
+            // such an object). tdf116501.odt's picture, anchored at the foot
+            // of page one, ends at the page's lower edge.
+            if (shape.OffsetXFromCell && shape.BoundedByPage && !shape.IsAsCharacter && !shape.IsPageAnchored && !shape.OffsetFromPage &&
+                !setup.Continuous)
+                top = Math.Max(0, Math.Min(top, setup.HeightPoints - BoxHeight(shape)));
+            var bounds = new BRect(area.Left + offset, top, BoxWidth(shape), BoxHeight(shape));
             // A shape set as a character is drawn where its box landed in its
             // line, and on no page its box is not on: a paragraph that runs on
             // to the next page carries it there if its line goes.
@@ -3720,6 +3729,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             bool keepAll = paragraph.Style.KeepTogether && height <= capacity;
             var paragraphPieces = new List<CutPiece>();
             List<(double Top, double Bottom)> blockers = CellObjectsLeavingNoRoom(document, index, anchorTop, width);
+            bool firstInCell = inTableCell && lines.Count == 0 && cells.Count == 0 && pieces.Count == 0;
             double cutTop = y;
             for (int lineIndex = 0; lineIndex < count; lineIndex++)
             {
@@ -3757,10 +3767,44 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             // caption), and keep its anchor with the object at a page cut.
             // Use this document's shapes: text boxes have their own paragraph
             // indices and must not pick up the body's objects by coincidence.
-            double objectBottom = document.Shapes.Where(shape => shape.ParagraphIndex == index &&
+            var cellObjects = document.Shapes.Where(shape => shape.ParagraphIndex == index &&
                     shape.OffsetXFromCell && shape.Wraps && !shape.IsPageAnchored && !shape.OffsetFromPage &&
-                    !HiddenWithAnchor(document, shape))
+                    !HiddenWithAnchor(document, shape)).ToList();
+            double objectBottom = cellObjects
                 .Select(shape => anchorTop + shape.OffsetY + BoxHeight(shape)).DefaultIfEmpty(anchorTop).Max();
+            // The cell's first paragraph, its first line pushed below objects
+            // that do not follow the text flow, may leave them behind: Writer
+            // splits the row there into an empty master text frame holding
+            // only the objects, which stay on the page the anchor is on however
+            // far down they reach, and a follow that starts the lines at the
+            // top of the cell on the next page (tdf116501.odt, and a soffice
+            // cut-down: a 5.56 cm wrap="none" picture in a cell's only
+            // paragraph near the foot of the page stays there, its line goes
+            // over). A paragraph after another in the cell moves on whole with
+            // its objects, and so does one whose objects follow the text flow,
+            // and an empty one, which has no text for a follow to start with
+            // (tdf132911.odt's pictures in empty cell paragraphs take their
+            // row to the next page).
+            if (firstInCell && count > 0 && paragraph.Length > 0 &&
+                composed.Lines[0].AnchorSkip > 0 && cellObjects.Count > 0 &&
+                cellObjects.All(shape => shape.BoundedByPage) && paragraphPieces.Count > 0)
+            {
+                LayoutLine first = composed.Lines[0];
+                var anchor = new LayoutLine([], anchorTop, 0, 0, index)
+                {
+                    TextAreaLeft = first.TextAreaLeft,
+                    TextAreaWidth = first.TextAreaWidth,
+                    IndentLeft = first.IndentLeft,
+                    IndentWidth = first.IndentWidth,
+                };
+                foreach (LayoutLine line in composed.Lines)
+                    line.AnchorLeftBehind = true;
+                lines.Insert(0, anchor);
+                paragraphPieces[0] = paragraphPieces[0] with { Top = first.Top };
+                paragraphPieces.Insert(0, new CutPiece(anchorTop, anchorTop));
+                objectBottom = anchorTop;
+                y = Math.Max(y, cellObjects.Max(shape => anchorTop + shape.OffsetY + BoxHeight(shape)));
+            }
             if (objectBottom > anchorTop && paragraphPieces.Count > 0)
             {
                 int covered = paragraphPieces.FindLastIndex(piece => piece.Top < objectBottom) + 1;
@@ -4386,7 +4430,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 line.Top += top;
                 line.Shift(shift);
                 lines.Add(line);
-                paragraphTops.TryAdd(line.ParagraphIndex, line.Top - line.AnchorSkip);
+                if (!line.AnchorLeftBehind)
+                    paragraphTops.TryAdd(line.ParagraphIndex, line.Top - line.AnchorSkip);
             }
         }
     }

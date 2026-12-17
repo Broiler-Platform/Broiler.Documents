@@ -170,6 +170,13 @@ public sealed class LayoutLine : IPaginatedLineArtifact
     /// </summary>
     internal double AnchorSkip { get; set; }
 
+    /// <summary>
+    /// True for a line of a cell paragraph whose objects stay at an empty
+    /// anchor line set before it, so the page the line lands on does not draw
+    /// them a second time.
+    /// </summary>
+    internal bool AnchorLeftBehind { get; set; }
+
     public double Height { get; internal set; }
 
     /// <summary>

@@ -309,6 +309,13 @@ public sealed class DocumentShape(
     /// keeps text above and below it (<see cref="ShapeWrap.TopAndBottom"/>),
     /// which still moves as before: <c>fdo43573-2-min.docx</c>'s pictures keep
     /// its 19 pages that way.
+    /// <para>
+    /// In a table cell it marks an object anchored to the paragraph that does
+    /// not follow the text flow (ODF's <c>style:flow-with-text</c> off). Writer
+    /// keeps it within the page's edges, and when it pushes the first line of
+    /// its cell's first paragraph past the page, it stays behind on the page the
+    /// paragraph starts while the line goes on (<c>tdf116501.odt</c>).
+    /// </para>
     /// </remarks>
     public bool BoundedByPage { get; init; }
 
