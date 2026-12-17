@@ -401,4 +401,83 @@ public sealed class DocumentLayoutRowSplitTests
         Assert.Equal(4, LinesStarting(result.Pages[0], "Left", document).Count());
         Assert.Equal(6, LinesStarting(result.Pages[1], "Left", document).Count());
     }
+
+    /// <summary>
+    /// <paramref name="before"/> body paragraphs, then a one-row table whose
+    /// first cell holds one line and a nested table of
+    /// <paramref name="nestedRows"/> one-line rows, and whose second cell holds
+    /// one line; the row is at least <paramref name="minHeight"/> tall.
+    /// </summary>
+    private static RichTextDocument RowWithNestedTable(int before, int nestedRows, double minHeight, TablePosition? position = null)
+    {
+        var paragraphs = new List<RichTextParagraph>();
+        for (int i = 0; i < before; i++)
+            paragraphs.Add(RichTextParagraph.Plain("Body " + i));
+
+        int start = paragraphs.Count;
+        paragraphs.Add(RichTextParagraph.Plain("Left"));
+        for (int i = 0; i < nestedRows; i++)
+            paragraphs.Add(RichTextParagraph.Plain("Nested " + i));
+        paragraphs.Add(RichTextParagraph.Plain("Right"));
+        paragraphs.Add(RichTextParagraph.Plain("After the table"));
+
+        var nested = new DocumentTable(start + 1, nestedRows,
+            [.. Enumerable.Range(0, nestedRows).Select(r => new TableRow([new TableCell(start + 1 + r, 1, 0)]))],
+            [150.0], cellPadding: 0, position: position);
+        var row = new TableRow(
+            [new TableCell(start, 1 + nestedRows, 0, tables: [nested]), new TableCell(start + 1 + nestedRows, 1, 1)],
+            minHeight: minHeight);
+        var table = new DocumentTable(start, 2 + nestedRows, [row], [200.0, 200.0], cellPadding: 0);
+        return RichTextDocument.FromParagraphs(paragraphs).WithTables([table]);
+    }
+
+    /// <summary>
+    /// Writer moves a row whose stated floor does not fit only when nothing of
+    /// it would go on to the next page (lcl_RecalcSplitLine gives up a follow
+    /// row with no content); a row whose nested table runs on splits, floor and
+    /// all. tdf170477.docx's Table4 breaks so beneath "p78".
+    /// </summary>
+    [Fact]
+    public void A_Rows_Minimum_Does_Not_Move_It_When_Its_Nested_Table_Runs_On()
+    {
+        int perPage = PerPage();
+        RichTextDocument document = RowWithNestedTable(perPage - 4, 10, minHeight: 400);
+
+        LayoutResult result = Layout(document);
+
+        Assert.Equal(2, result.Pages.Count);
+        Assert.Single(LinesStarting(result.Pages[0], "Left", document));
+        Assert.Single(LinesStarting(result.Pages[0], "Right", document));
+        Assert.Equal(3, LinesStarting(result.Pages[0], "Nested", document).Count());
+        Assert.Equal(7, LinesStarting(result.Pages[1], "Nested", document).Count());
+    }
+
+    /// <summary>
+    /// In a floating table, which Writer lays out in a fly that may split,
+    /// a row whose stated floor does not fit is not split even though its text
+    /// would run on (SwTabFrame::Split): it moves to the next page whole, as
+    /// fdo68607.docx's definitions do.
+    /// </summary>
+    [Fact]
+    public void A_Floating_Tables_Row_Whose_Minimum_Does_Not_Fit_Moves_Whole()
+    {
+        int perPage = PerPage();
+        var paragraphs = new List<RichTextParagraph>();
+        for (int i = 0; i < perPage - 4; i++)
+            paragraphs.Add(RichTextParagraph.Plain("Body " + i));
+        int start = paragraphs.Count;
+        for (int i = 0; i < 10; i++)
+            paragraphs.Add(RichTextParagraph.Plain("Cell " + i));
+        paragraphs.Add(RichTextParagraph.Plain("After the table"));
+
+        var row = new TableRow([new TableCell(start, 10, 0)], minHeight: 200);
+        var table = new DocumentTable(start, 10, [row], [200.0], cellPadding: 0,
+            position: new TablePosition(TableAnchor.Margin, 0, TableAnchor.Text, 0));
+        RichTextDocument document = RichTextDocument.FromParagraphs(paragraphs).WithTables([table]);
+
+        LayoutResult result = Layout(document);
+
+        Assert.Empty(LinesStarting(result.Pages[0], "Cell", document));
+        Assert.Equal(10, LinesStarting(result.Pages[1], "Cell", document).Count());
+    }
 }

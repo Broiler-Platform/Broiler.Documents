@@ -3007,6 +3007,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 CanSplit = !row.ExactHeight && row.CanSplit &&
                     row.Cells.All(cell => cell.RowSpan == 1 && !cell.IsRowSpanContinuation),
                 ExactHeight = row.ExactHeight,
+                InFloatingTable = keepsDefaultLines,
             };
             foreach (TableCell cell in row.Cells)
             {
@@ -4037,6 +4038,12 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         public bool CanSplit { get; set; }
 
         /// <summary>
+        /// True for a row of a floating table, or of a table nested in one,
+        /// which Writer lays out in a fly that may split; see <see cref="SplitAt"/>.
+        /// </summary>
+        public bool InFloatingTable { get; init; }
+
+        /// <summary>
         /// True for a box that holds several rows tied together by cells that
         /// span them (<see cref="Stack"/>): each cell's lines and box stand at
         /// their own place in it rather than at its top.
@@ -4259,11 +4266,6 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             if (Stacked)
                 return SplitStackedAt(room);
 
-            // A row whose stated floor fits on a fresh page must move there,
-            // even when its few text lines would fit in the space left here.
-            if (room < MinimumHeight && !allowStranding)
-                return null;
-
             var cuts = new double?[Contents.Count];
             bool kept = Contents.All(c => c.Pieces.Count == 0);
             bool carried = false;
@@ -4297,12 +4299,25 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 return null;
             if (!allowStranding && anyCellStranded)
                 return null;
+
+            // A row whose stated floor does not fit moves to the next page
+            // whole, even when its few text lines would fit in the space left
+            // here, unless some of its content goes on with it. Writer gives up
+            // a split whose follow row holds no content (lcl_RecalcSplitLine in
+            // tabfrm.cxx), but cuts the floor where a cell's text or a nested
+            // table's rows run on (tdf170477.docx's Table4, whose nested table
+            // continues on the next page). In a floating table, a fly that may
+            // split, it does not try (SwTabFrame::Split): fdo68607.docx's
+            // definitions move whole.
+            if (room < MinimumHeight && !allowStranding && (!carried || InFloatingTable))
+                return null;
+
             if (!carried)
             {
                 if (MinimumHeight > room)
                 {
-                    var fit = new RowBox { Height = room, CanSplit = true, MinimumHeight = Math.Min(MinimumHeight, room) };
-                    var remainder = new RowBox { CanSplit = true, MinimumHeight = Math.Max(0, MinimumHeight - room), Height = Math.Max(0, MinimumHeight - room) };
+                    var fit = new RowBox { Height = room, CanSplit = true, MinimumHeight = Math.Min(MinimumHeight, room), InFloatingTable = InFloatingTable };
+                    var remainder = new RowBox { CanSplit = true, InFloatingTable = InFloatingTable, MinimumHeight = Math.Max(0, MinimumHeight - room), Height = Math.Max(0, MinimumHeight - room) };
                     fit.Boxes.AddRange(Boxes);
                     remainder.Boxes.AddRange(Boxes);
                     for (int i = 0; i < Contents.Count; i++)
@@ -4318,8 +4333,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 return (this, null);
             }
 
-            var fitted = new RowBox { Height = room, CanSplit = true, MinimumHeight = Math.Min(MinimumHeight, room) };
-            var rest = new RowBox { CanSplit = true, MinimumHeight = Math.Max(0, MinimumHeight - room) };
+            var fitted = new RowBox { Height = room, CanSplit = true, MinimumHeight = Math.Min(MinimumHeight, room), InFloatingTable = InFloatingTable };
+            var rest = new RowBox { CanSplit = true, MinimumHeight = Math.Max(0, MinimumHeight - room), InFloatingTable = InFloatingTable };
             fitted.Boxes.AddRange(Boxes);
             rest.Boxes.AddRange(Boxes);
             for (int i = 0; i < Contents.Count; i++)
