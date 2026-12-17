@@ -104,4 +104,42 @@ public sealed class InlineImageTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new InlineImage(Bytes, "image/png", -1, 1));
         Assert.Throws<ArgumentOutOfRangeException>(() => new InlineImage(Bytes, "image/png", 1, -1));
     }
+    [Fact]
+    public void A_WordArt_Box_Keeps_Its_String_Through_Every_Copy()
+    {
+        var wordArt = new InlineWordArt(["Watch LIVE"], "Arial", false, false, Broiler.Graphics.Color.BColor.Black);
+        InlineImage box = new(Bytes, "image/png", 60, 90) { WordArt = wordArt };
+
+        Assert.Same(wordArt, box.WithSize(30, 45).WordArt);
+        Assert.Same(wordArt, box.WithAltText("text").WordArt);
+        Assert.Same(wordArt, box.WithPresentation(ImagePresentation.Default).WordArt);
+        Assert.Same(wordArt, box.WithResourceId(default).WordArt);
+    }
+
+    [Theory]
+    [InlineData(WordArtSlant.None, 0, 0, 0, 0)]
+    [InlineData(WordArtSlant.None, 1, 1, 100, 100)]
+    [InlineData(WordArtSlant.Up, 0, 0, 0, 50)]
+    [InlineData(WordArtSlant.Up, 1, 0, 100, 0)]
+    [InlineData(WordArtSlant.Up, 0, 1, 0, 100)]
+    [InlineData(WordArtSlant.Up, 1, 1, 100, 50)]
+    [InlineData(WordArtSlant.Down, 0, 0, 0, 0)]
+    [InlineData(WordArtSlant.Down, 1, 0, 100, 50)]
+    [InlineData(WordArtSlant.Down, 0, 1, 0, 50)]
+    public void A_Slanted_WordArt_Envelope_Shears_Its_Box(WordArtSlant slant, double u, double v, double x, double y)
+    {
+        // Slant up rises by half the height from left to right: its top edge
+        // runs from half way down at the left to the top right corner, and its
+        // bottom edge from the bottom left corner to half way up at the right.
+        var wordArt = new InlineWordArt(["a"], "Arial", false, false, Broiler.Graphics.Color.BColor.Black)
+        {
+            Slant = slant,
+            SlantAdjust = 0.5,
+        };
+
+        (double mappedX, double mappedY) = wordArt.Map(u, v, 100, 100);
+
+        Assert.Equal(x, mappedX, 6);
+        Assert.Equal(y, mappedY, 6);
+    }
 }

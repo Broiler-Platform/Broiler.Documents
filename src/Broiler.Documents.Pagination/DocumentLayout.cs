@@ -581,6 +581,10 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         var floatBoxes = new List<FloatBox>();
         var pageFloatingTables = new List<LayoutFloatingTable>();
         var floatCarry = new Queue<FloatCarry>();
+        // How far right of its place a table in the flow stands on this page,
+        // beside a floating table (BelowFloats); its rows on a later page stand
+        // in their place again.
+        double tableAside = 0;
 
         bool ColumnHasContent() =>
             currentLines.Count > columnStart || (column == 0 && (regionTop > pageTop || floatBoxes.Count > 0 ||
@@ -1050,7 +1054,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 room >= MinimumWrapRoom ? ShapeWrap.Square : ShapeWrap.TopAndBottom,
                 position.AllowOverlap,
                 position.ZOrder,
-                position.BehindText);
+                position.BehindText,
+                position.HorizontalAlignment is TableAlignment.None or TableAlignment.Start ? left + width : null);
             floatBoxes.Add(box);
             if (!position.BehindText)
             {
@@ -1065,8 +1070,17 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         // past one (testInlineTableShiftDown) rather than drawing the two over
         // each other. The whole table moves, not the rows that meet it, so a
         // table is not cut in two around the one beside it.
-        double BelowFloats(double top, List<RowBox> rows, double shift)
+        //
+        // A floating table placed from the left is passed on its right instead
+        // when the table fits between it and the column's right edge: Writer
+        // shifts an inline table right of the split frame a floating table is
+        // imported as rather than down (SwTabFrame::CalcFlyOffsets, which
+        // measures the room from the frame's edge without its distance from
+        // text, then stands the table that distance off it; tdf134227.docx).
+        // aside is how far right that moves the table.
+        double BelowFloats(double top, List<RowBox> rows, double shift, out double aside)
         {
+            aside = 0;
             if (!rows.Any(row => row.Boxes.Count > 0))
                 return top;
 
@@ -1078,19 +1092,24 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             double left = rows.SelectMany(row => row.Boxes).Min(box => box.Left) + shift;
             double right = rows.SelectMany(row => row.Boxes).Max(box => box.Left + box.Width) + shift;
             double height = rows.Sum(row => row.Height);
+            double columnRight = setup.ContentLeftPoints + shift + columns.Width;
             for (int attempt = 0; attempt < 8; attempt++)
             {
                 double moved = top;
                 double bottom = Math.Min(top + height, contentBottom);
                 foreach (FloatBox box in floatBoxes)
                 {
-                    if (!box.BehindText && box.Left < right && box.Right > left && box.Top < bottom && box.Bottom > top)
+                    if (box.BehindText || !(box.Left < right + aside && box.Right > left + aside && box.Top < bottom && box.Bottom > top))
+                        continue;
+                    if (box.EdgeRight is double edge && edge + (right - left) <= columnRight + 0.01)
+                        aside = Math.Max(aside, box.Right - left);
+                    else
                         moved = Math.Max(moved, box.Bottom);
                 }
 
                 foreach (var shapeBox in wrappingShapes)
                 {
-                    if (shapeBox.Left < right && shapeBox.Right > left && shapeBox.Top < bottom && shapeBox.Bottom > top)
+                    if (shapeBox.Left < right + aside && shapeBox.Right > left + aside && shapeBox.Top < bottom && shapeBox.Bottom > top)
                         moved = Math.Max(moved, shapeBox.Bottom);
                 }
 
@@ -1098,6 +1117,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                     break;
 
                 top = moved;
+                aside = 0;
             }
 
             return top;
@@ -1313,7 +1333,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         {
             int linesFrom = currentLines.Count;
             int cellsFrom = currentCells.Count;
-            row.PlaceAt(y, columns.Offset(column), currentLines, currentCells, _paragraphTops);
+            row.PlaceAt(y, columns.Offset(column) + tableAside, currentLines, currentCells, _paragraphTops);
             TakeNotes(currentLines.Skip(linesFrom), row.CanSplit);
             if (region is not null && columns.Count > 1)
             {
@@ -1490,14 +1510,14 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 List<RowBox> composedRows = ComposeTable(table, document, setup, setup.ContentLeftPoints, columns.Width);
                 if (!setup.Continuous)
                     StackOversizedSpans(composedRows, table, HeaderRowCount(table), contentBottom - pageTop);
-                y = BelowFloats(y, composedRows, columns.Offset(column));
+                y = BelowFloats(y, composedRows, columns.Offset(column), out tableAside);
                 double totalTableHeight = composedRows.Sum(row => row.Height);
                 if (table.KeepTogether && !setup.Continuous && totalTableHeight <= contentBottom - pageTop && y + totalTableHeight > contentBottom && ColumnHasContent())
                 {
                     if (region is not null && columns.Count > 1)
                         regionUnbalanced = true;
                     BreakColumn();
-                    y = BelowFloats(y, composedRows, columns.Offset(column));
+                    y = BelowFloats(y, composedRows, columns.Offset(column), out tableAside);
                 }
                 if (table.KeepWithNext && region is not null && columns.Count > 1)
                     regionUnbalanced = true;
@@ -1522,7 +1542,11 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                             document.Paragraphs[paragraphIndex - 1].Style.KeepWithNext;
                         // A kept table longer than a page still starts on a new
                         // one, as Word and LibreOffice place it (tdf119054.docx).
-                        if (y + required > contentBottom &&
+                        // Writer's own keep does not move one longer than a
+                        // page: that one splits where it is (tdf34957.odt).
+                        bool splitsWhereItIs = _styleDefaults.KeptTablesSplitWhereTheyStart &&
+                            totalTableHeight > contentBottom - pageTop;
+                        if (y + required > contentBottom && !splitsWhereItIs &&
                             ColumnHasContent() && (!keptWithPrevious || table.KeepTogether))
                         {
                             regionUnbalanced = true;
@@ -1547,6 +1571,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                         BreakPage();
                     else
                         BreakColumn();
+                    tableAside = 0;
                     if (inHeader || truncated || setup.Continuous)
                         return;
 
@@ -1681,6 +1706,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                         break;
                 }
 
+                tableAside = 0;
                 spacingAfterPrevious = table.SpacingAfter;
                 previousIsTable = true;
                 borderedAbove = null;
@@ -2631,7 +2657,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             if (headerParagraphs.Count == 0 && _running.HasAnyHeader && fromTop >= top)
                 headerParagraphs = [RichTextParagraph.Empty];
             double header = RunningHeight(headerParagraphs, setup, left, width, _running.EffectiveHeaderTables(selection),
-                _running.EffectiveHeaderShapes(selection));
+                _running.EffectiveHeaderShapes(selection), header: true);
             double overrun = fromTop + header + bandSpacing.Header - top;
             if (header > 0 && overrun > 0 && overrun <= (bottom - top) / 2)
                 top += overrun;
@@ -2872,8 +2898,17 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 TextAlignment.Right => area.Width - BoxWidth(shape),
                 _ => shape.FitsText ? shape.OffsetX + (shape.Width - BoxWidth(shape)) / 2 : shape.OffsetX,
             };
-            var bounds = new BRect(area.Left + offset, shape.TopOnPage(anchorTop),
-                BoxWidth(shape), BoxHeight(shape));
+            double top = shape.TopOnPage(anchorTop);
+            // An object in a table cell that does not follow the text flow is
+            // kept on its page: Writer moves it up until its foot is at the
+            // page's foot, and no higher than the page's top
+            // (SwAnchoredObjectPosition::ImplAdjustVertRelPos, bCheckBottom for
+            // such an object). tdf116501.odt's picture, anchored at the foot
+            // of page one, ends at the page's lower edge.
+            if (shape.OffsetXFromCell && shape.BoundedByPage && !shape.IsAsCharacter && !shape.IsPageAnchored && !shape.OffsetFromPage &&
+                !setup.Continuous)
+                top = Math.Max(0, Math.Min(top, setup.HeightPoints - BoxHeight(shape)));
+            var bounds = new BRect(area.Left + offset, top, BoxWidth(shape), BoxHeight(shape));
             // A shape set as a character is drawn where its box landed in its
             // line, and on no page its box is not on: a paragraph that runs on
             // to the next page carries it there if its line goes.
@@ -2972,6 +3007,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 CanSplit = !row.ExactHeight && row.CanSplit &&
                     row.Cells.All(cell => cell.RowSpan == 1 && !cell.IsRowSpanContinuation),
                 ExactHeight = row.ExactHeight,
+                InFloatingTable = keepsDefaultLines,
             };
             foreach (TableCell cell in row.Cells)
             {
@@ -3580,12 +3616,18 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// floating table's cells still keep: <c>tdf170846_2.docx</c>'s frame of kept
     /// paragraphs is neither split nor moved, and Writer lays a floating table out
     /// in a fly of its own rather than in the body's flow.
+    /// <para>
+    /// Given <paramref name="hungTables"/> (a header or footer), a floating
+    /// table placed against the text hangs from the top of the paragraph it is
+    /// anchored to and takes no room in the flow, and its top and bottom are
+    /// added to the list; see <see cref="ComposeRunningCore"/>.
+    /// </para>
     /// </remarks>
     private (List<LayoutLine> Lines, List<LayoutCell> Cells, List<CutPiece> Pieces, double Height) ComposeBlocks(
         RichTextDocument document, IReadOnlyList<DocumentTable> tables, int from, int to, DocumentPageBox setup,
         double left, double width, bool keepsDefaultLines = false, bool drawParagraphBorders = false,
         bool inTableCell = false, double gridOffset = 0, IReadOnlyList<DocumentShape>? asCharShapes = null,
-        int tableDepth = 0)
+        int tableDepth = 0, List<(double Top, double Bottom)>? hungTables = null)
     {
         var lines = new List<LayoutLine>();
         var cells = new List<LayoutCell>();
@@ -3595,6 +3637,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         double capacity = setup.ContentHeightPoints;
         bool keepPrevious = false;
         double spaceBelowPrevious = 0;
+        var hanging = new List<(List<RowBox> Rows, double AnchorTop, double Offset)>();
 
         int index = Math.Max(0, from);
         while (index < Math.Min(to, document.ParagraphCount))
@@ -3613,15 +3656,29 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 // both its row and the outer row permit splitting.
                 double nestedWidth = width;
                 double nestedLeft = left;
+                bool hangs = false;
                 if (nested.Position is TablePosition position)
                 {
                     nestedWidth = nested.FloatingWidthIn(width, setup.WidthPoints);
                     nestedLeft = position.LeftIn(left, width, nestedWidth, 1);
-                    if (position.VerticalAnchor == TableAnchor.Text && position.VerticalAlignment == TableAlignment.None)
+                    hangs = hungTables is not null && position.VerticalAnchor == TableAnchor.Text &&
+                        position.VerticalAlignment == TableAlignment.None;
+                    if (hangs)
+                        hanging.Add(([], y, position.Y));
+                    else if (position.VerticalAnchor == TableAnchor.Text && position.VerticalAlignment == TableAlignment.None)
                         y += Math.Max(0, position.Y);
                 }
                 List<RowBox> nestedRows = ComposeTable(nested, document, setup, nestedLeft, nestedWidth,
                     keepsDefaultLines, asCharShapes, tableDepth);
+                if (hangs)
+                {
+                    // The paragraph after the table is its anchor, and it starts
+                    // where the table would have: y does not move.
+                    hanging[^1].Rows.AddRange(nestedRows);
+                    index = nested.ParagraphEnd;
+                    continue;
+                }
+
                 double nestedHeight = nestedRows.Sum(row => row.Height);
                 if (nested.KeepTogether && nestedHeight <= capacity)
                 {
@@ -3694,6 +3751,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             bool keepAll = paragraph.Style.KeepTogether && height <= capacity;
             var paragraphPieces = new List<CutPiece>();
             List<(double Top, double Bottom)> blockers = CellObjectsLeavingNoRoom(document, index, anchorTop, width);
+            bool firstInCell = inTableCell && lines.Count == 0 && cells.Count == 0 && pieces.Count == 0;
             double cutTop = y;
             for (int lineIndex = 0; lineIndex < count; lineIndex++)
             {
@@ -3731,10 +3789,44 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             // caption), and keep its anchor with the object at a page cut.
             // Use this document's shapes: text boxes have their own paragraph
             // indices and must not pick up the body's objects by coincidence.
-            double objectBottom = document.Shapes.Where(shape => shape.ParagraphIndex == index &&
+            var cellObjects = document.Shapes.Where(shape => shape.ParagraphIndex == index &&
                     shape.OffsetXFromCell && shape.Wraps && !shape.IsPageAnchored && !shape.OffsetFromPage &&
-                    !HiddenWithAnchor(document, shape))
+                    !HiddenWithAnchor(document, shape)).ToList();
+            double objectBottom = cellObjects
                 .Select(shape => anchorTop + shape.OffsetY + BoxHeight(shape)).DefaultIfEmpty(anchorTop).Max();
+            // The cell's first paragraph, its first line pushed below objects
+            // that do not follow the text flow, may leave them behind: Writer
+            // splits the row there into an empty master text frame holding
+            // only the objects, which stay on the page the anchor is on however
+            // far down they reach, and a follow that starts the lines at the
+            // top of the cell on the next page (tdf116501.odt, and a soffice
+            // cut-down: a 5.56 cm wrap="none" picture in a cell's only
+            // paragraph near the foot of the page stays there, its line goes
+            // over). A paragraph after another in the cell moves on whole with
+            // its objects, and so does one whose objects follow the text flow,
+            // and an empty one, which has no text for a follow to start with
+            // (tdf132911.odt's pictures in empty cell paragraphs take their
+            // row to the next page).
+            if (firstInCell && count > 0 && paragraph.Length > 0 &&
+                composed.Lines[0].AnchorSkip > 0 && cellObjects.Count > 0 &&
+                cellObjects.All(shape => shape.BoundedByPage) && paragraphPieces.Count > 0)
+            {
+                LayoutLine first = composed.Lines[0];
+                var anchor = new LayoutLine([], anchorTop, 0, 0, index)
+                {
+                    TextAreaLeft = first.TextAreaLeft,
+                    TextAreaWidth = first.TextAreaWidth,
+                    IndentLeft = first.IndentLeft,
+                    IndentWidth = first.IndentWidth,
+                };
+                foreach (LayoutLine line in composed.Lines)
+                    line.AnchorLeftBehind = true;
+                lines.Insert(0, anchor);
+                paragraphPieces[0] = paragraphPieces[0] with { Top = first.Top };
+                paragraphPieces.Insert(0, new CutPiece(anchorTop, anchorTop));
+                objectBottom = anchorTop;
+                y = Math.Max(y, cellObjects.Max(shape => anchorTop + shape.OffsetY + BoxHeight(shape)));
+            }
             if (objectBottom > anchorTop && paragraphPieces.Count > 0)
             {
                 int covered = paragraphPieces.FindLastIndex(piece => piece.Top < objectBottom) + 1;
@@ -3755,6 +3847,25 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             spaceBelowPrevious = Math.Max(0, paragraph.Style.SpacingAfter);
             y += spaceBelowPrevious;
             index++;
+        }
+
+        foreach ((List<RowBox> rows, double anchorTop, double offset) in hanging)
+        {
+            // Writer moves a frame that follows the text flow down from its
+            // anchor only as far as the anchor's upper has room below it; in a
+            // header or footer, which cannot pass the frame on to a next page,
+            // a longer offset comes to nothing (lcl_DoesVertPosFits and its
+            // caller in tocntntanchoredobjectposition.cxx). A table raised
+            // above its anchor stays raised.
+            double rowTop = anchorTop + (offset > y - anchorTop ? 0 : offset);
+            double tableTop = rowTop;
+            foreach (RowBox row in rows)
+            {
+                row.PlaceAt(rowTop, 0, lines, cells, new Dictionary<int, double>());
+                rowTop += row.Height;
+            }
+
+            hungTables!.Add((tableTop, rowTop));
         }
 
         return (lines, cells, pieces, y);
@@ -3885,7 +3996,12 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         }
     }
 
-    private readonly record struct FloatBox(double Top, double Bottom, double Left, double Right, ShapeWrap Wrap, bool AllowOverlap = true, int ZOrder = 0, bool BehindText = false);
+    /// <param name="EdgeRight">
+    /// The right edge of a floating table placed from the left, without its
+    /// distance from text: a table in the flow may stand beside it
+    /// (<c>BelowFloats</c>). Null for one placed otherwise.
+    /// </param>
+    private readonly record struct FloatBox(double Top, double Bottom, double Left, double Right, ShapeWrap Wrap, bool AllowOverlap = true, int ZOrder = 0, bool BehindText = false, double? EdgeRight = null);
 
     /// <summary>The rows of a floating table still to stand on the next page, and where across.</summary>
     private sealed record FloatCarry(List<RowBox> Rows, double Left, double Width, DocumentTable Table, ListNumberer HeaderStart, int RowOffset);
@@ -3960,6 +4076,12 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
         /// <summary>True when the row may break across a page; see <see cref="TableRow.CanSplit"/>.</summary>
         public bool CanSplit { get; set; }
+
+        /// <summary>
+        /// True for a row of a floating table, or of a table nested in one,
+        /// which Writer lays out in a fly that may split; see <see cref="SplitAt"/>.
+        /// </summary>
+        public bool InFloatingTable { get; init; }
 
         /// <summary>
         /// True for a box that holds several rows tied together by cells that
@@ -4184,11 +4306,6 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             if (Stacked)
                 return SplitStackedAt(room);
 
-            // A row whose stated floor fits on a fresh page must move there,
-            // even when its few text lines would fit in the space left here.
-            if (room < MinimumHeight && !allowStranding)
-                return null;
-
             var cuts = new double?[Contents.Count];
             bool kept = Contents.All(c => c.Pieces.Count == 0);
             bool carried = false;
@@ -4222,12 +4339,25 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 return null;
             if (!allowStranding && anyCellStranded)
                 return null;
+
+            // A row whose stated floor does not fit moves to the next page
+            // whole, even when its few text lines would fit in the space left
+            // here, unless some of its content goes on with it. Writer gives up
+            // a split whose follow row holds no content (lcl_RecalcSplitLine in
+            // tabfrm.cxx), but cuts the floor where a cell's text or a nested
+            // table's rows run on (tdf170477.docx's Table4, whose nested table
+            // continues on the next page). In a floating table, a fly that may
+            // split, it does not try (SwTabFrame::Split): fdo68607.docx's
+            // definitions move whole.
+            if (room < MinimumHeight && !allowStranding && (!carried || InFloatingTable))
+                return null;
+
             if (!carried)
             {
                 if (MinimumHeight > room)
                 {
-                    var fit = new RowBox { Height = room, CanSplit = true, MinimumHeight = Math.Min(MinimumHeight, room) };
-                    var remainder = new RowBox { CanSplit = true, MinimumHeight = Math.Max(0, MinimumHeight - room), Height = Math.Max(0, MinimumHeight - room) };
+                    var fit = new RowBox { Height = room, CanSplit = true, MinimumHeight = Math.Min(MinimumHeight, room), InFloatingTable = InFloatingTable };
+                    var remainder = new RowBox { CanSplit = true, InFloatingTable = InFloatingTable, MinimumHeight = Math.Max(0, MinimumHeight - room), Height = Math.Max(0, MinimumHeight - room) };
                     fit.Boxes.AddRange(Boxes);
                     remainder.Boxes.AddRange(Boxes);
                     for (int i = 0; i < Contents.Count; i++)
@@ -4243,8 +4373,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 return (this, null);
             }
 
-            var fitted = new RowBox { Height = room, CanSplit = true, MinimumHeight = Math.Min(MinimumHeight, room) };
-            var rest = new RowBox { CanSplit = true, MinimumHeight = Math.Max(0, MinimumHeight - room) };
+            var fitted = new RowBox { Height = room, CanSplit = true, MinimumHeight = Math.Min(MinimumHeight, room), InFloatingTable = InFloatingTable };
+            var rest = new RowBox { CanSplit = true, MinimumHeight = Math.Max(0, MinimumHeight - room), InFloatingTable = InFloatingTable };
             fitted.Boxes.AddRange(Boxes);
             rest.Boxes.AddRange(Boxes);
             for (int i = 0; i < Contents.Count; i++)
@@ -4355,7 +4485,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 line.Top += top;
                 line.Shift(shift);
                 lines.Add(line);
-                paragraphTops.TryAdd(line.ParagraphIndex, line.Top - line.AnchorSkip);
+                if (!line.AnchorLeftBehind)
+                    paragraphTops.TryAdd(line.ParagraphIndex, line.Top - line.AnchorSkip);
             }
         }
     }
@@ -4689,7 +4820,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         IReadOnlyList<DocumentTable>? tables = null, IReadOnlyList<DocumentShape>? shapes = null)
     {
         (List<LayoutLine> lines, double height) = ComposeRunning(
-            paragraphs, tables ?? [], setup, frame.Left, frame.Width, out List<LayoutCell> tableCells, shapes);
+            paragraphs, tables ?? [], setup, frame.Left, frame.Width, out List<LayoutCell> tableCells, out _, shapes);
         if (lines.Count == 0 && tableCells.Count == 0)
             return lines;
 
@@ -5068,25 +5199,27 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// </summary>
     private (List<LayoutLine> Lines, double Height) ComposeRunning(
         IReadOnlyList<RichTextParagraph> paragraphs, DocumentPageBox setup, double left, double width) =>
-        ComposeRunning(paragraphs, [], setup, left, width, out _);
+        ComposeRunning(paragraphs, [], setup, left, width, out _, out _);
 
     /// <summary>
     /// A running band's lines and table cells, each placed from the top of the
     /// band. A band holding a table is composed as a frame's content is, so
     /// its cells keep their borders and padding: a footer whose only content
     /// is a table (nestedTableInFooter.odt) drew nothing when its cells were
-    /// flattened into paragraphs.
+    /// flattened into paragraphs. <paramref name="hangsBelow"/> is how far a
+    /// floating table hangs below the band's foot.
     /// </summary>
     private (List<LayoutLine> Lines, double Height) ComposeRunning(
         IReadOnlyList<RichTextParagraph> paragraphs, IReadOnlyList<DocumentTable> tables, DocumentPageBox setup,
-        double left, double width, out List<LayoutCell> cells, IReadOnlyList<DocumentShape>? shapes = null)
+        double left, double width, out List<LayoutCell> cells, out double hangsBelow,
+        IReadOnlyList<DocumentShape>? shapes = null)
     {
         _offBody++;
         (IReadOnlyList<DocumentShape>? outerShapes, int outerDepth) = (_bandShapes, _bandShapesDepth);
         (_bandShapes, _bandShapesDepth) = (shapes, _offBody);
         try
         {
-            return ComposeRunningCore(paragraphs, tables, setup, left, width, out cells, shapes ?? []);
+            return ComposeRunningCore(paragraphs, tables, setup, left, width, out cells, out hangsBelow, shapes ?? []);
         }
         finally
         {
@@ -5095,11 +5228,29 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         }
     }
 
+    /// <remarks>
+    /// A floating table placed against the text is a frame Writer anchors at the
+    /// paragraph after it, and a header's or footer's text does not wrap around
+    /// frames (<c>SwTextFly::InitCtor</c>, "#108724# Page header/footer content
+    /// doesn't have to wrap around floating screen objects", for Word's sake):
+    /// the band is as tall as its paragraphs, the table hangs from its anchor's
+    /// top, and the paragraph is drawn under it. tdf157131.docx's footer is such
+    /// a table, 29.75 points tall, over an empty paragraph; LibreOffice 24.2
+    /// ends the footer 15.2 points above its distance from the foot and hangs
+    /// the table there, running past the footer's foot. Measured with
+    /// LibreOffice 26.8 on cut-down documents: a header's text below such a
+    /// table 100 points tall starts at the table's foot, and a footer's table
+    /// raised 100 points above its paragraph leaves the footer where it was.
+    /// tdf149089.docx's header table, raised 1.35 points, had its paragraph's
+    /// bottom border drawn below it, 9 points lower than LibreOffice draws it.
+    /// </remarks>
     private (List<LayoutLine> Lines, double Height) ComposeRunningCore(
         IReadOnlyList<RichTextParagraph> paragraphs, IReadOnlyList<DocumentTable> tables, DocumentPageBox setup,
-        double left, double width, out List<LayoutCell> cells, IReadOnlyList<DocumentShape> shapes)
+        double left, double width, out List<LayoutCell> cells, out double hangsBelow,
+        IReadOnlyList<DocumentShape> shapes)
     {
         cells = [];
+        hangsBelow = 0;
         if (tables.Count > 0)
         {
             ListNumberer bodyLists = _lists;
@@ -5112,9 +5263,12 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 // where that line lands (table-in-frame-in-table-in-header-base.odt).
                 DocumentShape[] inCells = [.. shapes.Where(shape => shape.IsAsCharacter && !shape.IsPageAnchored &&
                     tables.Any(table => shape.ParagraphIndex >= table.ParagraphIndex && shape.ParagraphIndex < table.ParagraphEnd))];
+                var hung = new List<(double Top, double Bottom)>();
                 var blocks = ComposeBlocks(content, tables, 0, content.ParagraphCount, setup, left, width, drawParagraphBorders: true,
-                    asCharShapes: inCells);
+                    asCharShapes: inCells, hungTables: hung);
                 cells = blocks.Cells;
+                foreach ((_, double bottom) in hung)
+                    hangsBelow = Math.Max(hangsBelow, bottom - blocks.Height);
 
                 // Running lines are numbered below zero, as the paragraph path
                 // numbers them, so nothing reads one as a body paragraph's.
@@ -5160,10 +5314,19 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         return (lines, height);
     }
 
-    /// <summary>How tall a running band is, or zero for one with nothing in it.</summary>
+    /// <summary>
+    /// How tall a running band is, or zero for one with nothing in it: a
+    /// header reaches down to the foot of a floating table hanging below its
+    /// text (<paramref name="header"/>). A footer is not raised for one.
+    /// </summary>
     private double RunningHeight(IReadOnlyList<RichTextParagraph> paragraphs, DocumentPageBox setup, double left, double width,
-        IReadOnlyList<DocumentTable>? tables = null, IReadOnlyList<DocumentShape>? shapes = null) =>
-        paragraphs.Count == 0 ? 0 : ComposeRunning(paragraphs, tables ?? [], setup, left, width, out _, shapes).Height;
+        IReadOnlyList<DocumentTable>? tables = null, IReadOnlyList<DocumentShape>? shapes = null, bool header = false)
+    {
+        if (paragraphs.Count == 0)
+            return 0;
+        double height = ComposeRunning(paragraphs, tables ?? [], setup, left, width, out _, out double hangsBelow, shapes).Height;
+        return height + (header ? hangsBelow : 0);
+    }
 
     /// <summary>The notes cited in <paramref name="lines"/>, in the order they are cited.</summary>
     private static IEnumerable<DocumentNote> CitedNotes(IEnumerable<LayoutLine> lines)

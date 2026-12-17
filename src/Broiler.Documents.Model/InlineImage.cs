@@ -407,6 +407,15 @@ public sealed class InlineImage(
     /// box keeps its place in the layout and draws no ink.
     /// </summary>
     public bool MarksMissingPayload { get; } = marksMissingPayload;
+
+    /// <summary>
+    /// The WordArt string drawn into this image's box, or null for a picture.
+    /// A WordArt image carries no payload of its own (it is a missing payload
+    /// that is not marked); the page draws the glyphs where the layout set the
+    /// box.
+    /// </summary>
+    public InlineWordArt? WordArt { get; init; }
+
     /// <summary>
     /// U+FFFC OBJECT REPLACEMENT CHARACTER — the one character an image run
     /// holds. Text is never stored for an image; alternative text lives in
@@ -560,15 +569,15 @@ public sealed class InlineImage(
 
     /// <summary>Returns the same image drawn at a different size.</summary>
     public InlineImage WithSize(double? width, double? height) =>
-        new(Resource, ResourceId, width, height, AltText, Name, Presentation, IsMissingPayload, MarksMissingPayload);
+        new(Resource, ResourceId, width, height, AltText, Name, Presentation, IsMissingPayload, MarksMissingPayload) { WordArt = WordArt };
 
     /// <summary>Returns the same image with different alternative text.</summary>
     public InlineImage WithAltText(string? altText) =>
-        new(Resource, ResourceId, Width, Height, altText, Name, Presentation, IsMissingPayload, MarksMissingPayload);
+        new(Resource, ResourceId, Width, Height, altText, Name, Presentation, IsMissingPayload, MarksMissingPayload) { WordArt = WordArt };
 
     /// <summary>Returns the same image cropped and masked differently.</summary>
     public InlineImage WithPresentation(ImagePresentation? presentation) =>
-        new(Resource, ResourceId, Width, Height, AltText, Name, presentation, IsMissingPayload, MarksMissingPayload);
+        new(Resource, ResourceId, Width, Height, AltText, Name, presentation, IsMissingPayload, MarksMissingPayload) { WordArt = WordArt };
 
     /// <summary>
     /// Returns this picture with a new payload and no resource grant. Admit the
@@ -585,7 +594,7 @@ public sealed class InlineImage(
     /// which is what admitting a pasted or merged picture produces.
     /// </summary>
     public InlineImage WithResourceId(DocumentResourceId resourceId) =>
-        new(Resource, resourceId, Width, Height, AltText, Name, Presentation, IsMissingPayload, MarksMissingPayload);
+        new(Resource, resourceId, Width, Height, AltText, Name, Presentation, IsMissingPayload, MarksMissingPayload) { WordArt = WordArt };
 
     private static double? Validate(double? value, string name)
     {

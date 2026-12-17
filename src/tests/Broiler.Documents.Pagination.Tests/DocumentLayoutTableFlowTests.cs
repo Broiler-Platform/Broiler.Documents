@@ -84,6 +84,23 @@ public sealed class DocumentLayoutTableFlowTests
         Assert.Equal(13, result.Pages.Sum(page => page.Lines.Count));
     }
 
+    [Theory]
+    [InlineData(10, 8)]
+    [InlineData(7, 2)]
+    public void A_kept_table_longer_than_a_page_splits_where_it_starts_in_writer(int tableLines, int firstPageLines)
+    {
+        // tdf34957.odt: Writer splits a kept table longer than a page under the
+        // paragraph before it; one that fits a page still moves on whole
+        // (tdf91083.odt).
+        RichTextDocument document = RichTextDocument.FromParagraphs([Para(2), Para(tableLines), Para(1)])
+            .WithTables([new DocumentTable(1, 1, [new TableRow([new TableCell(1, 1, 0)])], [180],
+                cellPadding: 0, keepWithNext: true)])
+            .WithStyleDefaults(new DocumentStyleDefaults { KeptTablesSplitWhereTheyStart = true });
+        LayoutResult result = Layout(document);
+        Assert.Equal(firstPageLines, result.Pages[0].Lines.Count);
+        Assert.Equal(tableLines + 3, result.Pages.Sum(page => page.Lines.Count));
+    }
+
     private static RichTextParagraph Para(int lines) => RichTextParagraph.Create(
         string.Join("\u2028", Enumerable.Repeat("x", lines)), InlineStyle.Default,
         ParagraphStyle.Default with { LineHeightRule = LineHeightRule.Exact, LineHeight = 10 });
