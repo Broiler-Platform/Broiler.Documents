@@ -236,6 +236,28 @@ public sealed record DocumentStyleDefaults
     public bool PageBreaksKeepSpaceAbove { get; init; }
 
     /// <summary>
+    /// Whether the space above a paragraph that keeps it at the top of a page
+    /// or column is less the space below the paragraph before it, on the page
+    /// before, as Word lays it out.
+    /// </summary>
+    /// <remarks>
+    /// Writer does so for a document laid out to match Word, one with its
+    /// <c>TabOverMargin</c> or <c>TabOverSpacing</c> setting: 50 points below
+    /// the last paragraph of a page and 60 above the paragraph that opens the
+    /// next leave 10 at its top (<c>lcl_PartiallyCollapseUpper</c> in
+    /// <c>SwFlowFrame::CalcUpperSpace</c>; tdf#165047, first released in
+    /// LibreOffice 25.2.3; tdf165047_consolidatedTopMargin.docx). It does so
+    /// only where the space between paragraphs collapses
+    /// (<see cref="CollapsesParagraphSpacing"/>; tdf#166503: a document with
+    /// Writer's <c>AddParaTableSpacing</c> keeps all of it,
+    /// multiplePageStyles.fodt). A paragraph after a table keeps all of its
+    /// space above, and a hidden paragraph is passed over for the one before
+    /// it. Set by the DOCX and RTF readers, and by the ODT reader where either
+    /// setting is on.
+    /// </remarks>
+    public bool ConsolidatesSpaceAboveAtPageTop { get; init; }
+
+    /// <summary>
     /// Whether the space between two paragraphs is the larger of the first's
     /// space below and the second's space above, rather than both.
     /// </summary>
@@ -321,7 +343,7 @@ public sealed record DocumentStyleDefaults
         !TabsOverMargin && !UndecoratedLinks && WidowOrphanLines == 0 && !PreserveOpeningParagraphSpacing &&
         !KeepWithNextOpeningLines && !CollapsesParagraphSpacing && !LaysOutBodyParagraphBorders && !PrintsSheets &&
         !PageBreaksKeepSpaceAbove && !ProportionalSpacingRunsPastBottom && !IgnoresBlanksInLineHeight &&
-        !CollapsingTableBorders;
+        !CollapsingTableBorders && !ConsolidatesSpaceAboveAtPageTop;
 
     /// <summary>
     /// What <see cref="WidensSpaceRuns"/> adds to the width of

@@ -531,6 +531,9 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         var regionLines = new List<FlowItem>();
         bool regionUnbalanced = false;
         double spacingAfterPrevious = 0;
+        // Whether the block placed last was a table, whose space below a page
+        // top's space above is not consolidated with.
+        bool previousIsTable = false;
         // The bordered body paragraph just placed, which the next one may join.
         ParagraphStyle? borderedAbove = null;
         double borderBelowPrevious = 0;
@@ -1679,6 +1682,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 }
 
                 spacingAfterPrevious = table.SpacingAfter;
+                previousIsTable = true;
                 borderedAbove = null;
                 borderBelowPrevious = 0;
                 y += spacingAfterPrevious;
@@ -1822,6 +1826,11 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 opening.PageBreakKeepsSpaceAbove || _styleDefaults.PageBreaksKeepSpaceAbove;
             double spacingBefore = ColumnHasContent() ? _styleDefaults.SpaceAbove(style.SpacingBefore, spacingAfterPrevious)
                 : openingSpacing || style.ColumnBreakBefore ? Math.Max(0, style.SpacingBefore) : 0;
+            // Word takes the space the paragraph before left below it, on the
+            // page or column before, off the space kept at this one's top.
+            if (!ColumnHasContent() && paragraphIndex > 0 && !previousIsTable &&
+                _styleDefaults.ConsolidatesSpaceAboveAtPageTop && _styleDefaults.CollapsesParagraphSpacing)
+                spacingBefore = Math.Max(0, spacingBefore - spacingAfterPrevious);
 
             // Composed against the current column and moved across as it is placed:
             // a paragraph that runs out of room part way through continues in the
@@ -2185,6 +2194,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             borderBelowPrevious = borderBottom;
             borderedAbove = border is not null ? style : null;
             spacingAfterPrevious = Math.Max(0, style.SpacingAfter);
+            previousIsTable = false;
             y += spacingAfterPrevious;
             paragraphIndex = joinedLast + 1;
         }
