@@ -2657,7 +2657,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             if (headerParagraphs.Count == 0 && _running.HasAnyHeader && fromTop >= top)
                 headerParagraphs = [RichTextParagraph.Empty];
             double header = RunningHeight(headerParagraphs, setup, left, width, _running.EffectiveHeaderTables(selection),
-                _running.EffectiveHeaderShapes(selection));
+                _running.EffectiveHeaderShapes(selection), header: true);
             double overrun = fromTop + header + bandSpacing.Header - top;
             if (header > 0 && overrun > 0 && overrun <= (bottom - top) / 2)
                 top += overrun;
@@ -3616,12 +3616,18 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// floating table's cells still keep: <c>tdf170846_2.docx</c>'s frame of kept
     /// paragraphs is neither split nor moved, and Writer lays a floating table out
     /// in a fly of its own rather than in the body's flow.
+    /// <para>
+    /// Given <paramref name="hungTables"/> (a header or footer), a floating
+    /// table placed against the text hangs from the top of the paragraph it is
+    /// anchored to and takes no room in the flow, and its top and bottom are
+    /// added to the list; see <see cref="ComposeRunningCore"/>.
+    /// </para>
     /// </remarks>
     private (List<LayoutLine> Lines, List<LayoutCell> Cells, List<CutPiece> Pieces, double Height) ComposeBlocks(
         RichTextDocument document, IReadOnlyList<DocumentTable> tables, int from, int to, DocumentPageBox setup,
         double left, double width, bool keepsDefaultLines = false, bool drawParagraphBorders = false,
         bool inTableCell = false, double gridOffset = 0, IReadOnlyList<DocumentShape>? asCharShapes = null,
-        int tableDepth = 0)
+        int tableDepth = 0, List<(double Top, double Bottom)>? hungTables = null)
     {
         var lines = new List<LayoutLine>();
         var cells = new List<LayoutCell>();
@@ -3631,6 +3637,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         double capacity = setup.ContentHeightPoints;
         bool keepPrevious = false;
         double spaceBelowPrevious = 0;
+        var hanging = new List<(List<RowBox> Rows, double AnchorTop, double Offset)>();
 
         int index = Math.Max(0, from);
         while (index < Math.Min(to, document.ParagraphCount))
@@ -3649,15 +3656,29 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 // both its row and the outer row permit splitting.
                 double nestedWidth = width;
                 double nestedLeft = left;
+                bool hangs = false;
                 if (nested.Position is TablePosition position)
                 {
                     nestedWidth = nested.FloatingWidthIn(width, setup.WidthPoints);
                     nestedLeft = position.LeftIn(left, width, nestedWidth, 1);
-                    if (position.VerticalAnchor == TableAnchor.Text && position.VerticalAlignment == TableAlignment.None)
+                    hangs = hungTables is not null && position.VerticalAnchor == TableAnchor.Text &&
+                        position.VerticalAlignment == TableAlignment.None;
+                    if (hangs)
+                        hanging.Add(([], y, position.Y));
+                    else if (position.VerticalAnchor == TableAnchor.Text && position.VerticalAlignment == TableAlignment.None)
                         y += Math.Max(0, position.Y);
                 }
                 List<RowBox> nestedRows = ComposeTable(nested, document, setup, nestedLeft, nestedWidth,
                     keepsDefaultLines, asCharShapes, tableDepth);
+                if (hangs)
+                {
+                    // The paragraph after the table is its anchor, and it starts
+                    // where the table would have: y does not move.
+                    hanging[^1].Rows.AddRange(nestedRows);
+                    index = nested.ParagraphEnd;
+                    continue;
+                }
+
                 double nestedHeight = nestedRows.Sum(row => row.Height);
                 if (nested.KeepTogether && nestedHeight <= capacity)
                 {
@@ -3826,6 +3847,25 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             spaceBelowPrevious = Math.Max(0, paragraph.Style.SpacingAfter);
             y += spaceBelowPrevious;
             index++;
+        }
+
+        foreach ((List<RowBox> rows, double anchorTop, double offset) in hanging)
+        {
+            // Writer moves a frame that follows the text flow down from its
+            // anchor only as far as the anchor's upper has room below it; in a
+            // header or footer, which cannot pass the frame on to a next page,
+            // a longer offset comes to nothing (lcl_DoesVertPosFits and its
+            // caller in tocntntanchoredobjectposition.cxx). A table raised
+            // above its anchor stays raised.
+            double rowTop = anchorTop + (offset > y - anchorTop ? 0 : offset);
+            double tableTop = rowTop;
+            foreach (RowBox row in rows)
+            {
+                row.PlaceAt(rowTop, 0, lines, cells, new Dictionary<int, double>());
+                rowTop += row.Height;
+            }
+
+            hungTables!.Add((tableTop, rowTop));
         }
 
         return (lines, cells, pieces, y);
@@ -4780,7 +4820,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         IReadOnlyList<DocumentTable>? tables = null, IReadOnlyList<DocumentShape>? shapes = null)
     {
         (List<LayoutLine> lines, double height) = ComposeRunning(
-            paragraphs, tables ?? [], setup, frame.Left, frame.Width, out List<LayoutCell> tableCells, shapes);
+            paragraphs, tables ?? [], setup, frame.Left, frame.Width, out List<LayoutCell> tableCells, out _, shapes);
         if (lines.Count == 0 && tableCells.Count == 0)
             return lines;
 
@@ -5159,25 +5199,27 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// </summary>
     private (List<LayoutLine> Lines, double Height) ComposeRunning(
         IReadOnlyList<RichTextParagraph> paragraphs, DocumentPageBox setup, double left, double width) =>
-        ComposeRunning(paragraphs, [], setup, left, width, out _);
+        ComposeRunning(paragraphs, [], setup, left, width, out _, out _);
 
     /// <summary>
     /// A running band's lines and table cells, each placed from the top of the
     /// band. A band holding a table is composed as a frame's content is, so
     /// its cells keep their borders and padding: a footer whose only content
     /// is a table (nestedTableInFooter.odt) drew nothing when its cells were
-    /// flattened into paragraphs.
+    /// flattened into paragraphs. <paramref name="hangsBelow"/> is how far a
+    /// floating table hangs below the band's foot.
     /// </summary>
     private (List<LayoutLine> Lines, double Height) ComposeRunning(
         IReadOnlyList<RichTextParagraph> paragraphs, IReadOnlyList<DocumentTable> tables, DocumentPageBox setup,
-        double left, double width, out List<LayoutCell> cells, IReadOnlyList<DocumentShape>? shapes = null)
+        double left, double width, out List<LayoutCell> cells, out double hangsBelow,
+        IReadOnlyList<DocumentShape>? shapes = null)
     {
         _offBody++;
         (IReadOnlyList<DocumentShape>? outerShapes, int outerDepth) = (_bandShapes, _bandShapesDepth);
         (_bandShapes, _bandShapesDepth) = (shapes, _offBody);
         try
         {
-            return ComposeRunningCore(paragraphs, tables, setup, left, width, out cells, shapes ?? []);
+            return ComposeRunningCore(paragraphs, tables, setup, left, width, out cells, out hangsBelow, shapes ?? []);
         }
         finally
         {
@@ -5186,11 +5228,29 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         }
     }
 
+    /// <remarks>
+    /// A floating table placed against the text is a frame Writer anchors at the
+    /// paragraph after it, and a header's or footer's text does not wrap around
+    /// frames (<c>SwTextFly::InitCtor</c>, "#108724# Page header/footer content
+    /// doesn't have to wrap around floating screen objects", for Word's sake):
+    /// the band is as tall as its paragraphs, the table hangs from its anchor's
+    /// top, and the paragraph is drawn under it. tdf157131.docx's footer is such
+    /// a table, 29.75 points tall, over an empty paragraph; LibreOffice 24.2
+    /// ends the footer 15.2 points above its distance from the foot and hangs
+    /// the table there, running past the footer's foot. Measured with
+    /// LibreOffice 26.8 on cut-down documents: a header's text below such a
+    /// table 100 points tall starts at the table's foot, and a footer's table
+    /// raised 100 points above its paragraph leaves the footer where it was.
+    /// tdf149089.docx's header table, raised 1.35 points, had its paragraph's
+    /// bottom border drawn below it, 9 points lower than LibreOffice draws it.
+    /// </remarks>
     private (List<LayoutLine> Lines, double Height) ComposeRunningCore(
         IReadOnlyList<RichTextParagraph> paragraphs, IReadOnlyList<DocumentTable> tables, DocumentPageBox setup,
-        double left, double width, out List<LayoutCell> cells, IReadOnlyList<DocumentShape> shapes)
+        double left, double width, out List<LayoutCell> cells, out double hangsBelow,
+        IReadOnlyList<DocumentShape> shapes)
     {
         cells = [];
+        hangsBelow = 0;
         if (tables.Count > 0)
         {
             ListNumberer bodyLists = _lists;
@@ -5203,9 +5263,12 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                 // where that line lands (table-in-frame-in-table-in-header-base.odt).
                 DocumentShape[] inCells = [.. shapes.Where(shape => shape.IsAsCharacter && !shape.IsPageAnchored &&
                     tables.Any(table => shape.ParagraphIndex >= table.ParagraphIndex && shape.ParagraphIndex < table.ParagraphEnd))];
+                var hung = new List<(double Top, double Bottom)>();
                 var blocks = ComposeBlocks(content, tables, 0, content.ParagraphCount, setup, left, width, drawParagraphBorders: true,
-                    asCharShapes: inCells);
+                    asCharShapes: inCells, hungTables: hung);
                 cells = blocks.Cells;
+                foreach ((_, double bottom) in hung)
+                    hangsBelow = Math.Max(hangsBelow, bottom - blocks.Height);
 
                 // Running lines are numbered below zero, as the paragraph path
                 // numbers them, so nothing reads one as a body paragraph's.
@@ -5251,10 +5314,19 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         return (lines, height);
     }
 
-    /// <summary>How tall a running band is, or zero for one with nothing in it.</summary>
+    /// <summary>
+    /// How tall a running band is, or zero for one with nothing in it: a
+    /// header reaches down to the foot of a floating table hanging below its
+    /// text (<paramref name="header"/>). A footer is not raised for one.
+    /// </summary>
     private double RunningHeight(IReadOnlyList<RichTextParagraph> paragraphs, DocumentPageBox setup, double left, double width,
-        IReadOnlyList<DocumentTable>? tables = null, IReadOnlyList<DocumentShape>? shapes = null) =>
-        paragraphs.Count == 0 ? 0 : ComposeRunning(paragraphs, tables ?? [], setup, left, width, out _, shapes).Height;
+        IReadOnlyList<DocumentTable>? tables = null, IReadOnlyList<DocumentShape>? shapes = null, bool header = false)
+    {
+        if (paragraphs.Count == 0)
+            return 0;
+        double height = ComposeRunning(paragraphs, tables ?? [], setup, left, width, out _, out double hangsBelow, shapes).Height;
+        return height + (header ? hangsBelow : 0);
+    }
 
     /// <summary>The notes cited in <paramref name="lines"/>, in the order they are cited.</summary>
     private static IEnumerable<DocumentNote> CitedNotes(IEnumerable<LayoutLine> lines)
