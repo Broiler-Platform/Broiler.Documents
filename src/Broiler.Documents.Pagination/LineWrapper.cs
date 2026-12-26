@@ -414,6 +414,7 @@ internal sealed class LineWrapper(double tabStopPoints, IDocumentTextMeasurer? t
             Note = source.Note,
             Revised = source.Revised,
             Doubled = source.Doubled,
+            EastAsianFont = source.EastAsianFont,
             SourceOffset = source.SourceOffset < 0 ? -1 : source.SourceOffset + skipped,
             SourceMap = source.SourceMap?.Slice(skipped, text.Length),
         };

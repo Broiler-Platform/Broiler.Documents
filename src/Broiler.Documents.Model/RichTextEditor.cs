@@ -698,6 +698,8 @@ public sealed class RichTextEditor
         Background = over.Background ?? baseDelta.Background,
         SetFontFamily = over.SetFontFamily || baseDelta.SetFontFamily,
         FontFamily = over.SetFontFamily ? over.FontFamily : baseDelta.FontFamily,
+        SetEastAsianFontFamily = over.SetEastAsianFontFamily || baseDelta.SetEastAsianFontFamily,
+        EastAsianFontFamily = over.SetEastAsianFontFamily ? over.EastAsianFontFamily : baseDelta.EastAsianFontFamily,
         SetFontSize = over.SetFontSize || baseDelta.SetFontSize,
         FontSize = over.SetFontSize ? over.FontSize : baseDelta.FontSize,
         SetLink = over.SetLink || baseDelta.SetLink,

@@ -35,6 +35,12 @@ public readonly record struct InlineStyleDelta
 
     public string? FontFamily { get; init; }
 
+    /// <summary>True when <see cref="EastAsianFontFamily"/> is applied, even when it is null.</summary>
+    public bool SetEastAsianFontFamily { get; init; }
+
+    /// <summary>The run's East Asian family (<see cref="InlineStyle.EastAsianFontFamily"/>).</summary>
+    public string? EastAsianFontFamily { get; init; }
+
     public bool SetFontSize { get; init; }
 
     public float? FontSize { get; init; }
@@ -63,6 +69,7 @@ public readonly record struct InlineStyleDelta
         Foreground = Foreground ?? style.Foreground,
         Background = Background ?? style.Background,
         FontFamily = SetFontFamily ? FontFamily : style.FontFamily,
+        EastAsianFontFamily = SetEastAsianFontFamily ? EastAsianFontFamily : style.EastAsianFontFamily,
         FontSize = SetFontSize ? FontSize : style.FontSize,
         LinkHref = SetLink ? LinkHref : style.LinkHref,
     };
@@ -89,6 +96,10 @@ public readonly record struct InlineStyleDelta
 
     public static InlineStyleDelta WithFontFamily(string? family) => new() { SetFontFamily = true, FontFamily = family };
 
+    /// <summary>Sets the family East Asian characters are drawn in; null draws them in the run's font.</summary>
+    public static InlineStyleDelta WithEastAsianFontFamily(string? family) =>
+        new() { SetEastAsianFontFamily = true, EastAsianFontFamily = family };
+
     public static InlineStyleDelta WithFontSize(float? size) => new() { SetFontSize = true, FontSize = size };
 
     public static InlineStyleDelta WithLink(string? href) => new() { SetLink = true, LinkHref = href };
@@ -109,6 +120,8 @@ public readonly record struct InlineStyleDelta
         Background = BColor.Empty,
         SetFontFamily = true,
         FontFamily = null,
+        SetEastAsianFontFamily = true,
+        EastAsianFontFamily = null,
         SetFontSize = true,
         FontSize = null,
         SetLink = true,

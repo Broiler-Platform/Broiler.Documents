@@ -89,6 +89,13 @@ public sealed class LayoutPiece(string text, BFontStyle font, BColor color, BCol
     /// <summary>The note this piece is the citation of, or null.</summary>
     public DocumentNote? Note { get; internal set; }
 
+    /// <summary>
+    /// True when the piece is East Asian text set in its run's East Asian font
+    /// (<see cref="InlineStyle.EastAsianFontFamily"/>), which is what draws a
+    /// character neither that font nor any other face has.
+    /// </summary>
+    public bool EastAsianFont { get; internal set; }
+
     /// <summary>True when the piece is part of a tracked change the page shows, so its line is marked in the margin.</summary>
     public bool Revised { get; internal set; }
 
