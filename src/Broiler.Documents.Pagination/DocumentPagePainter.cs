@@ -50,6 +50,7 @@ public sealed class DocumentPagePainter
 
     private readonly LayoutSettings _settings;
     private readonly ImageStore _images;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> _anyFaceHas = new();
     private bool _verticalWriting;
 
     public DocumentPagePainter(LayoutSettings settings, ImageStore images)
@@ -635,8 +636,8 @@ public sealed class DocumentPagePainter
     }
 
     /// <summary>
-    /// Draws a piece's text, with each private-use character its face has no
-    /// glyph for drawn as the face's missing glyph (<c>.notdef</c>).
+    /// Draws a piece's text, with each character LibreOffice draws as the
+    /// face's missing glyph (<c>.notdef</c>) drawn so.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -649,11 +650,18 @@ public sealed class DocumentPagePainter
     /// reference set, so the missing glyph is what LibreOffice draws.
     /// </para>
     /// <para>
-    /// Other characters are left to the renderer: LibreOffice draws Arabic
-    /// from another face that has it, and East Asian text in the run's East
-    /// Asian font, neither of which this layout models. Drawing the Latin
-    /// face's empty <c>.notdef</c> there left tdf130314.docx's Chinese
-    /// paragraphs blank where LibreOffice draws boxes.
+    /// So is East Asian text set in its East Asian font
+    /// (<see cref="LayoutPiece.EastAsianFont"/>) where that font has a face of
+    /// its own and no face has the character: tdf49073.rtf's Japanese in
+    /// <c>\dbchf</c> Liberation Serif is a blank page in LibreOffice. A
+    /// family with no face of its own is left to the renderer: LibreOffice
+    /// replaces it with a face of its own choosing, not the one this layout
+    /// falls back to, and fdo77996.rtf's Chinese in such a font is drawn as
+    /// boxes. Other characters are left to the renderer too: LibreOffice draws
+    /// Arabic from another face that has it, and drawing the Latin face's
+    /// empty <c>.notdef</c> for East Asian text in a run with no East Asian
+    /// font left tdf130314.docx's Chinese paragraphs blank where LibreOffice
+    /// draws them in its own East Asian default and so as boxes.
     /// Where the face's outlines are not known, the text is drawn as it is.
     /// </para>
     /// </remarks>
@@ -661,7 +669,14 @@ public sealed class DocumentPagePainter
     {
         if (_settings.TextMeasurer is not Fonts.PaginationFontAdapter adapter ||
             adapter.FontService.ResolveFace(piece.Font.FamilyName, piece.Bold, piece.Italic) is not { TrueType: { } font } face ||
-            face.UnitsPerEm <= 0 || !HasMissingGlyph(piece.Text, font))
+            face.UnitsPerEm <= 0)
+        {
+            list.DrawText(run, new BPoint(piece.X, originY));
+            return;
+        }
+
+        bool eastAsian = piece.EastAsianFont && adapter.HasFace(piece.Font.FamilyName);
+        if (!HasMissingGlyph(piece.Text, font, eastAsian, adapter))
         {
             list.DrawText(run, new BPoint(piece.X, originY));
             return;
@@ -674,7 +689,7 @@ public sealed class DocumentPagePainter
         {
             Rune.DecodeFromUtf16(text.AsSpan(i), out Rune scalar, out int length);
             int codepoint = length == 0 ? -1 : scalar.Value;
-            if (codepoint >= 0 && !IsMissingGlyph(codepoint, font))
+            if (codepoint >= 0 && !IsMissingGlyph(codepoint, font, eastAsian, adapter))
             {
                 i += length;
                 continue;
@@ -696,20 +711,46 @@ public sealed class DocumentPagePainter
         }
     }
 
-    private static bool HasMissingGlyph(string text, TrueTypeFont font)
+    private bool HasMissingGlyph(string text, TrueTypeFont font, bool eastAsian, Fonts.PaginationFontAdapter fonts)
     {
         foreach (Rune scalar in text.EnumerateRunes())
         {
-            if (IsMissingGlyph(scalar.Value, font))
+            if (IsMissingGlyph(scalar.Value, font, eastAsian, fonts))
                 return true;
         }
         return false;
     }
 
-    /// <summary>True for a private-use character the face has no glyph for (<see cref="DrawRun"/>).</summary>
-    private static bool IsMissingGlyph(int codepoint, TrueTypeFont font) =>
-        System.Globalization.CharUnicodeInfo.GetUnicodeCategory(codepoint) == System.Globalization.UnicodeCategory.PrivateUse &&
-        font.GetGlyphIndex(codepoint) == 0;
+    /// <summary>
+    /// True for a character the face has no glyph for that LibreOffice draws
+    /// as the face's missing glyph (<see cref="DrawRun"/>): a private-use one,
+    /// or, in East Asian text set in its East Asian font, one no face has.
+    /// </summary>
+    private bool IsMissingGlyph(int codepoint, TrueTypeFont font, bool eastAsian, Fonts.PaginationFontAdapter fonts)
+    {
+        if (font.GetGlyphIndex(codepoint) != 0)
+            return false;
+        if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(codepoint) == System.Globalization.UnicodeCategory.PrivateUse)
+            return true;
+        return eastAsian && !char.IsWhiteSpace((char)Math.Min(codepoint, 0xFFFF)) && !AnyFaceHas(codepoint, fonts);
+    }
+
+    /// <summary>Whether a face of any family the font service holds has a glyph for the character.</summary>
+    private bool AnyFaceHas(int codepoint, Fonts.PaginationFontAdapter fonts)
+    {
+        if (_anyFaceHas.TryGetValue(codepoint, out bool known))
+            return known;
+        bool found = false;
+        foreach (string family in fonts.FontService.MappedFamilies)
+        {
+            if (fonts.FontService.ResolveFace(family)?.TrueType is { } other && other.GetGlyphIndex(codepoint) != 0)
+            {
+                found = true;
+                break;
+            }
+        }
+        return _anyFaceHas[codepoint] = found;
+    }
 
     /// <summary>
     /// Fills closed polygons by the non-zero winding rule, as a glyph's

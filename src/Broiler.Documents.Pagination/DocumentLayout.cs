@@ -6058,7 +6058,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         int offset = 0;
         int nextSlot = 0;
 
-        foreach (StyleRun run in paragraph.Runs)
+        foreach ((StyleRun run, bool eastAsian) in ScriptRuns(paragraph))
         {
             _cancellationToken.ThrowIfCancellationRequested();
             // Only the text from start to end: a drop cap's characters are
@@ -6171,6 +6171,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                     foreach (var (piece, startInFragment, inputLength) in MakePieces(fragment, run.Style))
                     {
                         piece.Width += SpaceRunExtraWidth(piece.Text, run.Style, piece.Font.Size);
+                        piece.EastAsianFont = eastAsian;
                         piece.SourceOffset = fragmentStart;
                         MapText(piece, fragmentStart + startInFragment, inputLength);
                         space.Add(piece);
@@ -6187,6 +6188,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
                     : fragment;
                 foreach (var (piece, startInFragment, inputLength) in MakePieces(display, run.Style))
                 {
+                    piece.EastAsianFont = eastAsian;
                     piece.SourceOffset = pieceStart;
                     pieceStart += piece.Text.Length;
                     MapText(piece, fragmentStart + startInFragment, inputLength);
@@ -6231,6 +6233,45 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             if (clusterStarts is not null)
                 piece.SourceMap = LayoutSourceMap.Text(clusterStarts, original.Length, sourceBase + offset, length,
                     piece.Text.Length, _settings.TextMeasurer, _settings.VisualTextMeasurer);
+        }
+    }
+
+    /// <summary>
+    /// The paragraph's runs, with each run that states an East Asian font
+    /// split where Writer's script portions change, and its Asian parts set in
+    /// that font (<see cref="WriterScript"/>). Writer measures and draws each
+    /// portion in its script's font, so a CJK character is as wide as the East
+    /// Asian font makes it and is drawn from it, whatever the Latin font is.
+    /// </summary>
+    private static IEnumerable<(StyleRun Run, bool EastAsian)> ScriptRuns(RichTextParagraph paragraph)
+    {
+        bool[]? asian = null;
+        int offset = 0;
+        foreach (StyleRun run in paragraph.Runs)
+        {
+            int start = offset;
+            offset += run.Length;
+            InlineStyle style = run.Style;
+            int end = Math.Min(offset, paragraph.Length);
+            if (string.IsNullOrEmpty(style.EastAsianFontFamily) || style.Image is not null || style.Note is not null ||
+                style.IsSymbolCharacter || end <= start || !WriterScript.HasAsian(paragraph.Text[start..end]))
+            {
+                yield return (run, false);
+                continue;
+            }
+
+            asian ??= WriterScript.EastAsianPositions(paragraph.Text);
+            InlineStyle eastAsianStyle = style with { FontFamily = style.EastAsianFontFamily };
+            int from = start;
+            for (int i = start + 1; i <= end; i++)
+            {
+                if (i < end && asian[i] == asian[from])
+                    continue;
+                // The run's last piece keeps whatever it covers past the text.
+                int length = i == end ? offset - from : i - from;
+                yield return asian[from] ? (new StyleRun(length, eastAsianStyle), true) : (new StyleRun(length, style), false);
+                from = i;
+            }
         }
     }
 

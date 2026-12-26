@@ -13,6 +13,20 @@ public readonly record struct InlineStyle
     public string? FontFamily { get; init; }
 
     /// <summary>
+    /// The family East Asian characters of the run are drawn in, or
+    /// <see langword="null"/> when the run states none and they are drawn in
+    /// <see cref="FontFamily"/> as everything else is.
+    /// </summary>
+    /// <remarks>
+    /// Word processors keep a font per script: RTF's <c>\dbch\af</c>, DOCX's
+    /// <c>w:eastAsia</c> and ODF's <c>style:font-name-asian</c>. Writer draws
+    /// a character it classes as Asian (Han, kana, Hangul, CJK punctuation and
+    /// full-width forms) in that font, whatever the Latin one is, and so
+    /// measures it in that font too.
+    /// </remarks>
+    public string? EastAsianFontFamily { get; init; }
+
+    /// <summary>
     /// Font size in <b>points</b>, or <see langword="null"/> for the default size.
     /// </summary>
     /// <remarks>
