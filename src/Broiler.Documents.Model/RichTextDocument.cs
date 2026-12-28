@@ -26,7 +26,8 @@ public sealed partial class RichTextDocument
         IReadOnlyList<DocumentSection>? sections = null,
         ShapeFill? pageBackground = null,
         NoteNumbering? noteNumbering = null,
-        bool showsRevisions = true)
+        bool showsRevisions = true,
+        bool ownsParagraphs = false)
     {
         ShowsRevisions = showsRevisions;
         RunningContent = runningContent ?? RunningContent.Empty;
@@ -40,6 +41,12 @@ public sealed partial class RichTextDocument
         if (paragraphs is null || paragraphs.Count == 0)
         {
             _paragraphs = [RichTextParagraph.Empty];
+        }
+        else if (ownsParagraphs && paragraphs is RichTextParagraph[] owned)
+        {
+            // An edit built this array for this document and keeps no reference
+            // to it, so a second copy would only cost time on every keystroke.
+            _paragraphs = owned;
         }
         else
         {
@@ -669,7 +676,7 @@ public sealed partial class RichTextDocument
         var paragraphs = new RichTextParagraph[_paragraphs.Length];
         Array.Copy(_paragraphs, paragraphs, _paragraphs.Length);
         paragraphs[index] = paragraph;
-        return new RichTextDocument(paragraphs, RunningContent, Shapes, PageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        return new RichTextDocument(paragraphs, RunningContent, Shapes, PageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions, ownsParagraphs: true);
     }
 
     /// <summary>
@@ -681,25 +688,23 @@ public sealed partial class RichTextDocument
     /// </summary>
     private RichTextDocument ReplaceRange(int index, int removeCount, List<RichTextParagraph> insert)
     {
-        var paragraphs = new List<RichTextParagraph>(_paragraphs.Length - removeCount + insert.Count);
-        for (int i = 0; i < index; i++)
-            paragraphs.Add(_paragraphs[i]);
-        foreach (RichTextParagraph paragraph in insert)
-            paragraphs.Add(paragraph);
-        for (int i = index + removeCount; i < _paragraphs.Length; i++)
-            paragraphs.Add(_paragraphs[i]);
+        var paragraphs = new RichTextParagraph[_paragraphs.Length - removeCount + insert.Count];
+        Array.Copy(_paragraphs, paragraphs, index);
+        insert.CopyTo(paragraphs, index);
+        Array.Copy(_paragraphs, index + removeCount, paragraphs, index + insert.Count, _paragraphs.Length - index - removeCount);
 
         return new RichTextDocument(
             paragraphs,
             RunningContent,
-            ShiftShapes(index, removeCount, insert.Count, paragraphs.Count),
+            ShiftShapes(index, removeCount, insert.Count, paragraphs.Length),
             PageGeometry,
             ShiftTables(index, removeCount, insert.Count),
             StyleDefaults,
             ShiftSections(index, removeCount, insert.Count),
             PageBackground,
             NoteNumbering,
-            ShowsRevisions);
+            ShowsRevisions,
+            ownsParagraphs: true);
     }
 
     /// <summary>Keep floating objects attached to their surviving paragraph when the body changes length.</summary>
