@@ -113,6 +113,14 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     private (double Header, double Footer) _bandSpacing;
     private PageFrame? _frame;
     private IReadOnlyList<DocumentShape> _documentShapes = [];
+
+    // The body's shapes set as characters, by the paragraph that holds them, so
+    // composing a paragraph does not look through every shape of the document.
+    private ILookup<int, DocumentShape>? _slotShapes;
+
+    // What MakePieces returns, reused because it is called for every word.
+    private readonly List<(LayoutPiece Piece, int Start, int Length)> _pieceBuffer = [];
+
     // The box each shape set as a character takes in its line, made once so
     // the shape finds the box it was given wherever its line is placed.
     private readonly Dictionary<ShapeCharacterSlot, InlineImage> _slotBoxes = new(ReferenceEqualityComparer.Instance);
@@ -331,6 +339,7 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         bool IsHidden(int index) => DocumentSection.Containing(document.Sections, index)?.Hidden == true;
         _documentShapes = document.Shapes.Where(shape => !IsHidden(shape.ParagraphIndex) && !HiddenWithAnchor(document, shape)).ToArray();
         _slotBoxes.Clear();
+        _slotShapes = _documentShapes.Where(shape => shape.CharacterSlot is not null).ToLookup(shape => shape.ParagraphIndex);
         ILookup<int, DocumentShape> shapesByAnchor = _documentShapes.ToLookup(shape => shape.ParagraphIndex);
         _background = document.PageBackground;
         _styleDefaults = document.StyleDefaults;
@@ -6369,10 +6378,14 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
     /// <summary>
     /// The drawable pieces for a fragment. Usually one; small capitals produce
-    /// two sizes and therefore more than one.
+    /// two sizes and therefore more than one. The list is reused: read it before
+    /// the next call.
     /// </summary>
-    private IEnumerable<(LayoutPiece Piece, int Start, int Length)> MakePieces(string text, InlineStyle style)
+    private List<(LayoutPiece Piece, int Start, int Length)> MakePieces(string text, InlineStyle style)
     {
+        List<(LayoutPiece Piece, int Start, int Length)> pieces = _pieceBuffer;
+        pieces.Clear();
+
         // Text set in Symbol is drawn as the characters it stands for, in the
         // document's own face, as LibreOffice draws it where Symbol is replaced.
         if (SymbolFontText.IsSymbolFamily(style.FontFamily))
@@ -6391,8 +6404,8 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
 
         if (style.Capitalization != TextCapitalization.SmallCaps)
         {
-            yield return (MakeTextPiece(Transform(text, style), style, _settings.DecorateLinks), 0, text.Length);
-            yield break;
+            pieces.Add((MakeTextPiece(Transform(text, style), style, _settings.DecorateLinks), 0, text.Length));
+            return pieces;
         }
 
         // Small capitals: letters the author typed in lower case are drawn as
@@ -6409,12 +6422,14 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
             {
                 string slice = text[start..i].ToUpperInvariant();
                 if (slice.Length > 0)
-                    yield return (MakeTextPiece(slice, style, _settings.DecorateLinks, small == true ? 0.8 : 1.0), start, i - start);
+                    pieces.Add((MakeTextPiece(slice, style, _settings.DecorateLinks, small == true ? 0.8 : 1.0), start, i - start));
                 start = i;
             }
 
             small = current;
         }
+
+        return pieces;
     }
 
     private LayoutPiece MakeTextPiece(string text, InlineStyle style, bool decorateLink, double sizeScale = 1.0)
@@ -6589,10 +6604,10 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
     /// </summary>
     private List<(int Offset, ShapeCharacterSlot Slot)>? SlotsIn(int paragraphIndex, int sourceBase, int length)
     {
-        IReadOnlyList<DocumentShape>? shapes;
+        IEnumerable<DocumentShape>? shapes;
         int index;
         if (_offBody == 0 && paragraphIndex >= 0)
-            (shapes, index) = (_documentShapes, paragraphIndex);
+            (shapes, index) = (_slotShapes![paragraphIndex], paragraphIndex);
         else if (_bandShapes is not null && _offBody == _bandShapesDepth)
             (shapes, index) = (_bandShapes, paragraphIndex >= 0 ? paragraphIndex : -1 - paragraphIndex);
         else
@@ -6603,13 +6618,17 @@ public sealed class DocumentLayout(LayoutSettings settings, ImageStore images)
         {
             if (shape.CharacterSlot is not ShapeCharacterSlot slot || shape.ParagraphIndex != index ||
                 shape.IsPageAnchored || slot.Width <= 0 || slot.Height <= 0 || slot.Offset < sourceBase ||
-                (slots is not null && slots.Exists(entry => ReferenceEquals(entry.Slot, slot))))
+                Holds(slots, slot))
                 continue;
             (slots ??= []).Add((Math.Min(slot.Offset - sourceBase, length), slot));
         }
 
         // Stable, so slots at one offset keep the order they were read in.
         return slots?.OrderBy(entry => entry.Offset).ToList();
+
+        // Apart from the loop, whose every shape would otherwise allocate the closure.
+        static bool Holds(List<(int Offset, ShapeCharacterSlot Slot)>? slots, ShapeCharacterSlot slot) =>
+            slots is not null && slots.Exists(entry => ReferenceEquals(entry.Slot, slot));
     }
 
     /// <summary>

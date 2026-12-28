@@ -1064,15 +1064,13 @@ public sealed class TableEvaluationResult
         Dictionary<CellAddress, CellValue> values,
         Dictionary<CellAddress, FormulaError> errors,
         HashSet<CellAddress> cyclicCells,
-        Dictionary<CellAddress, HashSet<CellAddress>>? dependencies = null)
+        IReadOnlyDictionary<CellAddress, IReadOnlySet<CellAddress>> dependencies)
     {
         Table = table;
         _values = values;
         _errors = errors;
         _cyclicCells = cyclicCells;
-        _dependencies = dependencies != null
-            ? dependencies.ToDictionary(k => k.Key, v => (IReadOnlySet<CellAddress>)v.Value)
-            : new Dictionary<CellAddress, IReadOnlySet<CellAddress>>();
+        _dependencies = dependencies;
     }
 
     /// <summary>The evaluated table.</summary>
@@ -1087,7 +1085,10 @@ public sealed class TableEvaluationResult
     /// <summary>Set of cells that participated in or transitively depended on a circular reference.</summary>
     public IReadOnlySet<CellAddress> CyclicCells => _cyclicCells;
 
-    /// <summary>Map of formula cells to their set of dependencies.</summary>
+    /// <summary>
+    /// Map of formula cells to their set of dependencies. A set lists its cells when it
+    /// is first read, so reading those of many long ranges takes time and memory.
+    /// </summary>
     public IReadOnlyDictionary<CellAddress, IReadOnlySet<CellAddress>> Dependencies => _dependencies;
 
     /// <summary>Gets the evaluated cell value at the specified coordinate.</summary>
@@ -1145,7 +1146,12 @@ public static class TableFormulaEngine
     // Keep the previous maximum range size without limiting its starting row or column.
     private const int MaxCrossSheetRangeCells = 1001 * 257;
     private const int MaxFormulaWork = MaxCrossSheetRangeCells;
-    private const int MaxEvaluationWork = 4_000_000;
+
+    // What one evaluation may spend on reading cells and following references. A
+    // cell read once for several aggregates counts once (RangeAggregateCache).
+    // It lets each of 5,000 rows look through all 5,000, and stops a hostile table
+    // after a few seconds.
+    private const int MaxEvaluationWork = 30_000_000;
 
     private sealed class FormulaWorkLimitException : Exception;
 
@@ -1241,23 +1247,27 @@ public static class TableFormulaEngine
             }
         }
 
-        // 2. Parse formulas into ASTs
-        var dependencies = new Dictionary<CellAddress, HashSet<CellAddress>>();
+        // 2. Parse formulas into ASTs and find what they refer to
+        CellAddress[] formulaCells = [.. formulaTexts.Keys];
+        var formulaNumbers = new Dictionary<CellAddress, int>(formulaCells.Length);
+        foreach (CellAddress addr in formulaCells)
+            formulaNumbers.Add(addr, formulaNumbers.Count);
+
+        var graph = new FormulaDependencyGraph(grid, formulaNumbers);
+        var dependencies = new Dictionary<CellAddress, IReadOnlySet<CellAddress>>();
         int remainingWork = MaxEvaluationWork;
         foreach (var (addr, text) in formulaTexts)
         {
             FormulaError error = FormulaError.Num;
             if (remainingWork > 0 && FormulaParser.TryParse(text, out var ast, out error))
             {
-                var deps = new HashSet<CellAddress>();
-                int allowed = Math.Min(remainingWork, MaxFormulaWork);
-                int remaining = allowed;
-                bool complete = TryExtractDependencies(ast!, addr, rowCount, colCount, grid, deps, ref remaining);
-                remainingWork -= allowed - remaining;
-                if (complete)
+                var blocks = new List<CellBlock>();
+                bool complete = TryCollectReferences(ast!, addr, rowCount, colCount, blocks, out int visited);
+                remainingWork -= Math.Min(remainingWork, visited);
+                if (complete && graph.TryAdd(formulaNumbers[addr], blocks, ref remainingWork))
                 {
                     formulaAsts[addr] = ast!;
-                    dependencies[addr] = deps;
+                    dependencies[addr] = new FormulaDependencySet([.. blocks], grid);
                     continue;
                 }
                 error = FormulaError.Num;
@@ -1267,7 +1277,8 @@ public static class TableFormulaEngine
             evaluatedValues[addr] = CellValue.FromError(error);
         }
 
-        var (topoOrder, inCycle) = OrderFormulas(dependencies);
+        var (order, cycles) = graph.Resolve();
+        HashSet<CellAddress> inCycle = [.. cycles.Select(number => formulaCells[number])];
 
         // Mark all cyclic cells
         foreach (var cyclic in inCycle)
@@ -1311,8 +1322,9 @@ public static class TableFormulaEngine
         var evalContext = new FormulaContext(rowCount, colCount, grid, staticValues, evaluatedValues,
             crossSheetLookup, crossSheetGrid, remainingWork);
 
-        foreach (var addr in topoOrder)
+        foreach (int number in order)
         {
+            CellAddress addr = formulaCells[number];
             if (!inCycle.Contains(addr) && formulaAsts.TryGetValue(addr, out var ast))
             {
                 evalContext.BeginFormula(addr);
@@ -1339,77 +1351,6 @@ public static class TableFormulaEngine
         return new TableEvaluationResult(table, finalValues, errors, inCycle, dependencies);
     }
 
-    private static (List<CellAddress> Order, HashSet<CellAddress> Cycles) OrderFormulas(
-        Dictionary<CellAddress, HashSet<CellAddress>> dependencies)
-    {
-        var seen = new HashSet<CellAddress>();
-        var order = new List<CellAddress>(dependencies.Count);
-        var incoming = new Dictionary<CellAddress, List<CellAddress>>();
-        var pending = new Stack<(CellAddress Cell, HashSet<CellAddress>.Enumerator Edges)>();
-
-        // Finish each dependency before its caller. Record the reverse graph
-        // while walking the edges so the second pass can find exact cycles.
-        foreach (CellAddress root in dependencies.Keys)
-        {
-            if (!seen.Add(root))
-                continue;
-            pending.Push((root, dependencies[root].GetEnumerator()));
-            while (pending.TryPop(out var frame))
-            {
-                if (!frame.Edges.MoveNext())
-                {
-                    order.Add(frame.Cell);
-                    continue;
-                }
-
-                pending.Push(frame);
-                CellAddress next = frame.Edges.Current;
-                if (!dependencies.TryGetValue(next, out HashSet<CellAddress>? nextEdges))
-                    continue;
-
-                if (!incoming.TryGetValue(next, out List<CellAddress>? callers))
-                    incoming[next] = callers = [];
-                callers.Add(frame.Cell);
-                if (seen.Add(next))
-                    pending.Push((next, nextEdges.GetEnumerator()));
-            }
-        }
-
-        // Reverse finishing order identifies the strongly connected components
-        // of the reverse graph. Other callers can receive a cycle error when
-        // they evaluate, while only members of a cycle belong in CyclicCells.
-        var cycles = new HashSet<CellAddress>();
-        seen.Clear();
-        var reversePending = new Stack<CellAddress>();
-        var component = new List<CellAddress>();
-        for (int i = order.Count - 1; i >= 0; i--)
-        {
-            CellAddress root = order[i];
-            if (!seen.Add(root))
-                continue;
-
-            component.Clear();
-            reversePending.Push(root);
-            while (reversePending.TryPop(out CellAddress cell))
-            {
-                component.Add(cell);
-                if (incoming.TryGetValue(cell, out List<CellAddress>? callers))
-                {
-                    foreach (CellAddress caller in callers)
-                    {
-                        if (seen.Add(caller))
-                            reversePending.Push(caller);
-                    }
-                }
-            }
-
-            if (component.Count > 1 || dependencies[root].Contains(root))
-                cycles.UnionWith(component);
-        }
-
-        return (order, cycles);
-    }
-
     /// <summary>
     /// Parses a formula expression and extracts all cell dependencies.
     /// </summary>
@@ -1426,11 +1367,10 @@ public static class TableFormulaEngine
         if (!FormulaParser.TryParse(formula, out var ast, out _))
             return new HashSet<CellAddress>();
 
-        var deps = new HashSet<CellAddress>();
         grid ??= TableGrid.FromTable(new DocumentTable(0, 0, []));
-        int remaining = MaxFormulaWork;
-        return TryExtractDependencies(ast!, currentCell, totalRows, totalCols, grid, deps, ref remaining)
-            ? deps
+        var blocks = new List<CellBlock>();
+        return TryCollectReferences(ast!, currentCell, totalRows, totalCols, blocks, out _)
+            ? FormulaDependencySet.Expand(blocks, grid)
             : new HashSet<CellAddress>();
     }
 
@@ -1442,17 +1382,23 @@ public static class TableFormulaEngine
         TableGrid grid,
         HashSet<CellAddress> deps)
     {
-        int remaining = MaxFormulaWork;
-        var collected = new HashSet<CellAddress>();
-        if (!TryExtractDependencies(node, currentCell, totalRows, totalCols, grid, collected, ref remaining))
+        var blocks = new List<CellBlock>();
+        if (!TryCollectReferences(node, currentCell, totalRows, totalCols, blocks, out _))
             throw new InvalidOperationException("The formula's dependencies exceed the supported work budget.");
-        deps.UnionWith(collected);
+        deps.UnionWith(FormulaDependencySet.Expand(blocks, grid));
     }
 
-    private static bool TryExtractDependencies(
+    /// <summary>
+    /// The parts of the grid a formula refers to. False when it is larger, or
+    /// refers to more cells, than one formula may.
+    /// </summary>
+    /// <param name="visited">How many of the formula's nodes were looked at.</param>
+    private static bool TryCollectReferences(
         FormulaNode node, CellAddress currentCell, int totalRows, int totalCols,
-        TableGrid grid, HashSet<CellAddress> deps, ref int remaining)
+        List<CellBlock> blocks, out int visited)
     {
+        visited = 0;
+        long remaining = MaxFormulaWork;
         var pending = new Stack<FormulaNode>();
         pending.Push(node);
         while (pending.TryPop(out FormulaNode? current))
@@ -1460,29 +1406,22 @@ public static class TableFormulaEngine
             if (remaining == 0)
                 return false;
             remaining--;
+            visited++;
 
             switch (current)
             {
                 case CellRefNode cellRef:
-                    AddCellDependency(cellRef.Address, totalRows, totalCols, grid, deps);
+                    CellAddress address = cellRef.Address;
+                    if (CellBlock.Clip(address.Row, address.Column, 1, 1, totalRows, totalCols) is { Count: > 0 } cell)
+                        blocks.Add(cell);
                     break;
-                case CellRangeNode rangeNode:
-                    var (_, _, rows, columns) = rangeNode.Range.ClipTo(totalRows, totalCols);
-                    long positions = (long)rows * columns;
-                    if (positions > remaining)
+                case CellRangeNode or DirectionalRangeNode:
+                    CellBlock block = BlockOf(current, currentCell, totalRows, totalCols);
+                    if (block.Count > remaining)
                         return false;
-                    remaining -= (int)positions;
-                    foreach (var addr in rangeNode.Range.EnumerateCells(totalRows, totalCols))
-                        AddCellDependency(addr, totalRows, totalCols, grid, deps);
-                    break;
-                case DirectionalRangeNode dirNode:
-                    foreach (var addr in EnumerateDirectionalCells(dirNode.Kind, currentCell, totalRows, totalCols))
-                    {
-                        if (remaining == 0)
-                            return false;
-                        remaining--;
-                        AddCellDependency(addr, totalRows, totalCols, grid, deps);
-                    }
+                    remaining -= block.Count;
+                    if (block.Count > 0)
+                        blocks.Add(block);
                     break;
                 case UnaryOpNode unary:
                     pending.Push(unary.Operand);
@@ -1503,51 +1442,25 @@ public static class TableFormulaEngine
         return true;
     }
 
-    private static void AddCellDependency(
-        CellAddress addr,
-        int totalRows,
-        int totalCols,
-        TableGrid grid,
-        HashSet<CellAddress> deps)
+    /// <summary>The part of the grid a range in the formula of <paramref name="currentCell"/> covers.</summary>
+    private static CellBlock BlockOf(FormulaNode range, CellAddress currentCell, int totalRows, int totalCols)
     {
-        if (addr.Row >= 0 && addr.Row < totalRows && addr.Column >= 0 && addr.Column < totalCols)
+        (int row, int column) = currentCell;
+        switch (range)
         {
-            var slot = grid.GetSlot(addr.Row, addr.Column);
-            if (slot.IsOccupied)
-            {
-                deps.Add(new CellAddress(slot.RootRow, slot.RootColumn));
-            }
-            else
-            {
-                deps.Add(addr);
-            }
-        }
-    }
-
-    private static IEnumerable<CellAddress> EnumerateDirectionalCells(
-        DirectionalRangeKind kind,
-        CellAddress currentCell,
-        int totalRows,
-        int totalCols)
-    {
-        switch (kind)
-        {
-            case DirectionalRangeKind.Above:
-                for (int r = 0; r < currentCell.Row; r++)
-                    yield return new CellAddress(r, currentCell.Column);
-                break;
-            case DirectionalRangeKind.Below:
-                for (int r = currentCell.Row + 1; r < totalRows; r++)
-                    yield return new CellAddress(r, currentCell.Column);
-                break;
-            case DirectionalRangeKind.Left:
-                for (int c = 0; c < currentCell.Column; c++)
-                    yield return new CellAddress(currentCell.Row, c);
-                break;
-            case DirectionalRangeKind.Right:
-                for (int c = currentCell.Column + 1; c < totalCols; c++)
-                    yield return new CellAddress(currentCell.Row, c);
-                break;
+            case CellRangeNode node:
+                var (firstRow, firstColumn, rows, columns) = node.Range.ClipTo(totalRows, totalCols);
+                return new CellBlock(firstRow, firstColumn, rows, columns);
+            case DirectionalRangeNode { Kind: DirectionalRangeKind.Above }:
+                return CellBlock.Clip(0, column, row, 1, totalRows, totalCols);
+            case DirectionalRangeNode { Kind: DirectionalRangeKind.Below }:
+                return CellBlock.Clip(row + 1L, column, totalRows - row - 1L, 1, totalRows, totalCols);
+            case DirectionalRangeNode { Kind: DirectionalRangeKind.Left }:
+                return CellBlock.Clip(row, 0, 1, column, totalRows, totalCols);
+            case DirectionalRangeNode { Kind: DirectionalRangeKind.Right }:
+                return CellBlock.Clip(row, column + 1L, 1, totalCols - column - 1L, totalRows, totalCols);
+            default:
+                return default;
         }
     }
 
@@ -1564,6 +1477,7 @@ public static class TableFormulaEngine
         public int TotalRows => totalRows;
         public int TotalCols => totalCols;
         public TableGrid Grid => grid;
+        private readonly Dictionary<(string? Sheet, int Row, int Column, int Columns), RangeAggregateCache> _aggregates = [];
         private int _remainingFormulaWork;
 
         public CellAddress CurrentCell { get; private set; }
@@ -1574,17 +1488,53 @@ public static class TableFormulaEngine
             _remainingFormulaWork = MaxFormulaWork;
         }
 
-        private void ChargeReference()
+        /// <summary>The part of the grid a range in the current formula covers.</summary>
+        public CellBlock BlockOf(FormulaNode range) =>
+            TableFormulaEngine.BlockOf(range, CurrentCell, totalRows, totalCols);
+
+        private void ChargeFormula(long references)
         {
-            if (remainingWork == 0 || _remainingFormulaWork == 0)
+            if (references > _remainingFormulaWork)
+                throw new FormulaWorkLimitException();
+            _remainingFormulaWork -= (int)references;
+        }
+
+        private void ChargeRead()
+        {
+            if (remainingWork == 0)
                 throw new FormulaWorkLimitException();
             remainingWork--;
-            _remainingFormulaWork--;
+        }
+
+        /// <summary>
+        /// The aggregate of a range of this table or, with a name, of another
+        /// sheet. Every cell in it has its final value by the time a formula
+        /// asks for it, so what one formula has read serves the next.
+        /// </summary>
+        public RangeAggregate Aggregate(string? sheetName, CellBlock block)
+        {
+            // The formula is charged for the whole range, whatever others have
+            // read of it, so its own limit does not depend on them.
+            ChargeFormula(block.Count);
+            var key = (sheetName, block.Row, block.Column, block.Columns);
+            if (!_aggregates.TryGetValue(key, out RangeAggregateCache? cache))
+                _aggregates.Add(key, cache = new RangeAggregateCache());
+            return cache.Get(block.Rows, block.Columns, (row, column) =>
+            {
+                var address = new CellAddress(block.Row + row, block.Column + column);
+                return sheetName is null ? ReadCell(address) : ReadSheetCell(sheetName, address);
+            });
         }
 
         public CellValue GetCellValue(CellAddress addr)
         {
-            ChargeReference();
+            ChargeFormula(1);
+            return ReadCell(addr);
+        }
+
+        private CellValue ReadCell(CellAddress addr)
+        {
+            ChargeRead();
             if (addr.Row < 0 || addr.Row >= totalRows || addr.Column < 0 || addr.Column >= totalCols)
                 return CellValue.FromError(FormulaError.Ref);
 
@@ -1606,7 +1556,13 @@ public static class TableFormulaEngine
 
         public CellValue GetSheetCellValue(string sheetName, CellAddress addr)
         {
-            ChargeReference();
+            ChargeFormula(1);
+            return ReadSheetCell(sheetName, addr);
+        }
+
+        private CellValue ReadSheetCell(string sheetName, CellAddress addr)
+        {
+            ChargeRead();
             if (crossSheetLookup != null)
                 return crossSheetLookup(sheetName, addr);
             return CellValue.FromError(FormulaError.Ref);
@@ -1678,8 +1634,8 @@ public static class TableFormulaEngine
                     : CellValue.FromError(rangeError);
 
             case DirectionalRangeNode dir:
-                using (var cells = EnumerateDirectionalCells(dir.Kind, ctx.CurrentCell, ctx.TotalRows, ctx.TotalCols).GetEnumerator())
-                    return cells.MoveNext() ? ctx.GetCellValue(cells.Current) : CellValue.Empty;
+                CellBlock beside = ctx.BlockOf(dir);
+                return beside.Count > 0 ? ctx.GetCellValue(new CellAddress(beside.Row, beside.Column)) : CellValue.Empty;
 
             case UnaryOpNode unary:
                 return EvaluateUnary(unary, ctx);
@@ -1829,110 +1785,48 @@ public static class TableFormulaEngine
         }
 
         // 2. Statistical & Aggregates
-        if (name is "SUM" or "AVERAGE" or "AVG" or "COUNT" or "COUNTA" or "MIN" or "MAX" or "PRODUCT" or "MEDIAN")
+        if (name is "SUM" or "AVERAGE" or "AVG" or "COUNT" or "COUNTA" or "MIN" or "MAX" or "PRODUCT")
+        {
+            RangeAggregate total = AggregateArguments(func.Arguments, ctx, out FormulaError rangeError);
+            if (rangeError != FormulaError.None)
+                return CellValue.FromError(rangeError);
+            if (name == "COUNT")
+                return CellValue.FromNumber(total.Numbers);
+            if (name == "COUNTA")
+                return CellValue.FromNumber(total.NonEmpty);
+            if (total.Error is CellValue error)
+                return error;
+            if (total.Numbers == 0)
+                return name is "AVERAGE" or "AVG" ? CellValue.FromError(FormulaError.Div0) : CellValue.FromNumber(0);
+            return CellValue.FromNumber(name switch
+            {
+                "SUM" => total.Sum,
+                "MIN" => total.Min,
+                "MAX" => total.Max,
+                "PRODUCT" => total.Product,
+                _ => total.Sum / total.Numbers,
+            });
+        }
+
+        if (name == "MEDIAN")
         {
             var items = FlattenArguments(func.Arguments, ctx, out FormulaError rangeError);
             if (rangeError != FormulaError.None)
                 return CellValue.FromError(rangeError);
-            switch (name)
+            var nums = new List<double>();
+            foreach (var (val, fromCell) in items)
             {
-                case "SUM":
-                {
-                    double sum = 0;
-                    foreach (var (val, fromCell) in items)
-                    {
-                        if (val.IsError) return val;
-                        if (val.IsNumber) sum += val.Number;
-                        else if (!fromCell && val.AsDouble(out double d)) sum += d;
-                    }
-                    return CellValue.FromNumber(sum);
-                }
-                case "AVERAGE" or "AVG":
-                {
-                    double sum = 0;
-                    int count = 0;
-                    foreach (var (val, fromCell) in items)
-                    {
-                        if (val.IsError) return val;
-                        if (val.IsNumber) { sum += val.Number; count++; }
-                        else if (!fromCell && val.AsDouble(out double d)) { sum += d; count++; }
-                    }
-                    if (count == 0) return CellValue.FromError(FormulaError.Div0);
-                    return CellValue.FromNumber(sum / count);
-                }
-                case "COUNT":
-                {
-                    int count = 0;
-                    foreach (var (val, fromCell) in items)
-                    {
-                        if (val.IsNumber) count++;
-                        else if (!fromCell && val.AsDouble(out _)) count++;
-                    }
-                    return CellValue.FromNumber(count);
-                }
-                case "COUNTA":
-                {
-                    int count = 0;
-                    foreach (var (val, _) in items)
-                    {
-                        if (!val.IsEmpty) count++;
-                    }
-                    return CellValue.FromNumber(count);
-                }
-                case "MIN":
-                {
-                    double min = double.PositiveInfinity;
-                    int count = 0;
-                    foreach (var (val, fromCell) in items)
-                    {
-                        if (val.IsError) return val;
-                        if (val.IsNumber) { if (val.Number < min) min = val.Number; count++; }
-                        else if (!fromCell && val.AsDouble(out double d)) { if (d < min) min = d; count++; }
-                    }
-                    return CellValue.FromNumber(count > 0 ? min : 0);
-                }
-                case "MAX":
-                {
-                    double max = double.NegativeInfinity;
-                    int count = 0;
-                    foreach (var (val, fromCell) in items)
-                    {
-                        if (val.IsError) return val;
-                        if (val.IsNumber) { if (val.Number > max) max = val.Number; count++; }
-                        else if (!fromCell && val.AsDouble(out double d)) { if (d > max) max = d; count++; }
-                    }
-                    return CellValue.FromNumber(count > 0 ? max : 0);
-                }
-                case "PRODUCT":
-                {
-                    double prod = 1;
-                    int count = 0;
-                    foreach (var (val, fromCell) in items)
-                    {
-                        if (val.IsError) return val;
-                        if (val.IsNumber) { prod *= val.Number; count++; }
-                        else if (!fromCell && val.AsDouble(out double d)) { prod *= d; count++; }
-                    }
-                    return CellValue.FromNumber(count > 0 ? prod : 0);
-                }
-                case "MEDIAN":
-                {
-                    var nums = new List<double>();
-                    foreach (var (val, fromCell) in items)
-                    {
-                        if (val.IsError) return val;
-                        if (val.IsNumber) nums.Add(val.Number);
-                        else if (!fromCell && val.AsDouble(out double d)) nums.Add(d);
-                    }
-                    if (nums.Count == 0) return CellValue.FromError(FormulaError.Num);
-                    nums.Sort();
-                    int count = nums.Count;
-                    double med = (count % 2 == 1)
-                        ? nums[count / 2]
-                        : (nums[count / 2 - 1] + nums[count / 2]) / 2.0;
-                    return CellValue.FromNumber(med);
-                }
+                if (val.IsError) return val;
+                if (val.IsNumber) nums.Add(val.Number);
+                else if (!fromCell && val.AsDouble(out double d)) nums.Add(d);
             }
+            if (nums.Count == 0) return CellValue.FromError(FormulaError.Num);
+            nums.Sort();
+            int count = nums.Count;
+            double med = (count % 2 == 1)
+                ? nums[count / 2]
+                : (nums[count / 2 - 1] + nums[count / 2]) / 2.0;
+            return CellValue.FromNumber(med);
         }
 
         // 3. Math Functions
@@ -2745,6 +2639,37 @@ public static class TableFormulaEngine
         return string.Equals(cellVal.Format(), crit, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>The aggregate of every value the arguments name, each range taken from what is already known of it.</summary>
+    private static RangeAggregate AggregateArguments(
+        IReadOnlyList<FormulaNode> args,
+        FormulaContext ctx,
+        out FormulaError rangeError)
+    {
+        rangeError = FormulaError.None;
+        var total = new RangeAggregate();
+        foreach (FormulaNode arg in args)
+        {
+            switch (arg)
+            {
+                case CellRangeNode or DirectionalRangeNode:
+                    total.Add(ctx.Aggregate(null, ctx.BlockOf(arg)));
+                    break;
+                case SheetRangeNode sheetRange:
+                    rangeError = ctx.GetSheetRangeSize(sheetRange.SheetName, sheetRange.Range, out int rows, out int columns);
+                    if (rangeError != FormulaError.None)
+                        return total;
+                    total.Add(ctx.Aggregate(sheetRange.SheetName,
+                        new CellBlock(sheetRange.Range.StartRow, sheetRange.Range.StartCol, rows, columns)));
+                    break;
+                default:
+                    total.Add(EvaluateNode(arg, ctx), fromCell: arg is CellRefNode or SheetRefNode);
+                    break;
+            }
+        }
+
+        return total;
+    }
+
     private static List<(CellValue Value, bool FromCell)> FlattenArguments(
         IReadOnlyList<FormulaNode> args,
         FormulaContext ctx,
@@ -2780,7 +2705,7 @@ public static class TableFormulaEngine
             }
             else if (arg is DirectionalRangeNode dirNode)
             {
-                foreach (var addr in EnumerateDirectionalCells(dirNode.Kind, ctx.CurrentCell, ctx.TotalRows, ctx.TotalCols))
+                foreach (var addr in ctx.BlockOf(dirNode).Cells())
                     list.Add((ctx.GetCellValue(addr), true));
             }
             else if (arg is CellRefNode cellRef)

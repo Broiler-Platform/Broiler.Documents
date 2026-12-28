@@ -452,6 +452,14 @@ public class TableFormulaTests
     }
 
     // Helper utilities
+    /// <summary>Rows holding their number in A and the given formulas, written for it, from B on.</summary>
+    private static DocumentTable NumberedRows(int count, params Func<int, string>[] formulas) =>
+        new(0, 0, [.. Enumerable.Range(1, count).Select(row => new TableRow(
+        [
+            new TableCell(0, 0, 0, value: CellValue.FromNumber(row)),
+            .. formulas.Select((formula, column) => new TableCell(0, 0, column + 1, formula: formula(row))),
+        ]))]);
+
     private static DocumentTable CreateTable(int rows, int cols)
     {
         var tableRows = new List<TableRow>(rows);
@@ -660,6 +668,86 @@ public class TableFormulaTests
         Assert.Equal(FormulaError.Num, result[sum].Error);
         Assert.False(result.Dependencies.ContainsKey(sum));
         Assert.Equal(10, result[0, 1].Number);
+    }
+
+    [Fact]
+    public void Running_Totals_Of_A_Long_Column_Are_All_Evaluated()
+    {
+        const int rows = 5000;
+        DocumentTable table = NumberedRows(rows, row => $"=A{row}*2", row => $"=SUM(B$1:B{row})", row => $"=A{row}/SUM(A$1:A${rows})");
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table);
+
+        Assert.Empty(result.Errors);
+        for (int row = 1; row <= rows; row++)
+        {
+            Assert.Equal((double)row * (row + 1), result[row - 1, 2].Number);
+            Assert.Equal(row / (rows * (rows + 1) / 2.0), result[row - 1, 3].Number);
+        }
+    }
+
+    [Fact]
+    public void A_Conditional_Count_Over_A_Long_Column_Fits_In_Every_Row()
+    {
+        const int rows = 2500;
+        DocumentTable table = NumberedRows(rows, row => $"=COUNTIF(A$1:A${rows},A{row})");
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table);
+
+        Assert.Empty(result.Errors);
+        Assert.Equal(1, result[0, 1].Number);
+        Assert.Equal(1, result[rows - 1, 1].Number);
+    }
+
+    [Fact]
+    public void Range_Aggregates_Do_Not_Depend_On_The_Order_Of_Their_Lengths()
+    {
+        const int rows = 200;
+        // Longest first, then lengths on both sides of what is kept between them.
+        int[] lengths = [200, 1, 64, 63, 65, 199, 128, 127, 2, 200, 130];
+        DocumentTable table = NumberedRows(rows, row => row <= lengths.Length
+            ? $"=SUM(A1:A{lengths[row - 1]})+MAX(A1:A{lengths[row - 1]})*COUNT(A1:A{lengths[row - 1]})" : "=0");
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table);
+
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            double length = lengths[i];
+            Assert.Equal((length * (length + 1) / 2) + (length * length), result[i, 1].Number);
+        }
+    }
+
+    [Fact]
+    public void A_Cycle_Through_A_Long_Range_Holds_Only_The_Cells_On_It()
+    {
+        // B1 adds up all of C, whose fortieth cell alone refers back to it.
+        DocumentTable table = NumberedRows(100,
+            row => row == 1 ? "=SUM(C1:C100)" : "=1",
+            row => row == 40 ? "=B1" : $"=A{row}",
+            row => row == 1 ? "=SUM(C1:C39)" : "=SUM(C41:C100)");
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table);
+
+        Assert.Equal([new CellAddress(0, 1), new CellAddress(39, 2)], result.CyclicCells.Order());
+        Assert.Equal(39 * 40 / 2, result[0, 3].Number);
+        Assert.Equal((100 * 101 / 2) - (40 * 41 / 2), result[1, 3].Number);
+    }
+
+    [Fact]
+    public void Dependencies_List_Every_Cell_Of_A_Range_And_The_Root_Of_A_Merged_One()
+    {
+        var table = new DocumentTable(0, 0,
+        [
+            new TableRow([new TableCell(0, 0, 0, columnSpan: 2, value: CellValue.FromNumber(1))]),
+            new TableRow([new TableCell(0, 0, 1, value: CellValue.FromNumber(2))]),
+            new TableRow([new TableCell(0, 0, 1, formula: "=SUM(B1:B2,A3)")]),
+        ]);
+
+        IReadOnlySet<CellAddress> dependencies = TableFormulaEngine.Evaluate(table).Dependencies[new CellAddress(2, 1)];
+
+        Assert.Equal([new CellAddress(0, 0), new CellAddress(1, 1), new CellAddress(2, 0)], dependencies.Order());
+        Assert.Equal(3, dependencies.Count);
+        Assert.False(dependencies.Contains(new CellAddress(0, 1)));
     }
 
     [Fact]
