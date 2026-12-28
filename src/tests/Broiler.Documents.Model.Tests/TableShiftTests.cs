@@ -331,6 +331,62 @@ public sealed class TableShiftTests
         Assert.Equal(2, split.Rows[1].Cells.Count);
     }
 
+    private static TableCell FilledCell(int paragraph, int column) => new(paragraph, 1, column,
+        formula: "=1+4", numberFormat: "0.00", value: CellValue.FromNumber(5), wrapText: true,
+        note: new CellNote("check"), hyperlink: new CellHyperlink("https://example.com/"));
+
+    private static void AssertFilled(TableCell cell)
+    {
+        Assert.Equal("=1+4", cell.Formula);
+        Assert.Equal("0.00", cell.NumberFormat);
+        Assert.Equal(5, cell.Value?.Number);
+        Assert.True(cell.WrapText);
+        Assert.NotNull(cell.Note);
+        Assert.NotNull(cell.Hyperlink);
+    }
+
+    [Fact]
+    public void Merging_Cells_Keeps_What_The_First_One_Holds()
+    {
+        var table = new DocumentTable(0, 4,
+        [
+            new TableRow([FilledCell(0, 0), new TableCell(1, 1, 1)]),
+            new TableRow([new TableCell(2, 1, 0), new TableCell(3, 1, 1)]),
+        ]);
+
+        DocumentTable merged = table.MergeCells(0, 0, 2, 2);
+
+        AssertFilled(merged.Rows[0].Cells[0]);
+        Assert.Equal(4, merged.Rows[0].Cells[0].ParagraphCount);
+        Assert.Null(merged.Rows[1].Cells[0].Value);
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 2)]
+    public void Splitting_A_Cell_Leaves_Its_Content_In_The_First_Part_Only(int rowSpan, int columnSpan)
+    {
+        var table = new DocumentTable(0, 4,
+        [
+            new TableRow([FilledCell(0, 0), new TableCell(1, 1, 1)]),
+            new TableRow([new TableCell(2, 1, 0), new TableCell(3, 1, 1)]),
+        ]);
+
+        DocumentTable split = table.MergeCells(0, 0, rowSpan, columnSpan).SplitCell(0, 0, horizontalSplit: 2);
+
+        AssertFilled(split.Rows[0].Cells[0]);
+        TableCell[] added = rowSpan == 1 ? [split.Rows[0].Cells[1]] : [split.Rows[0].Cells[1], .. split.Rows[1].Cells];
+        Assert.All(added, cell =>
+        {
+            Assert.Null(cell.Formula);
+            Assert.Null(cell.Value);
+            Assert.Null(cell.Note);
+            Assert.Null(cell.Hyperlink);
+            Assert.Equal("0.00", cell.NumberFormat);
+            Assert.True(cell.WrapText);
+        });
+    }
+
     [Fact]
     public void SplitCell_1x1Cell_HorizontalSplit_CreatesMultipleCells()
     {

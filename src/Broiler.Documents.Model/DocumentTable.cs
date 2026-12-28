@@ -1028,18 +1028,8 @@ public sealed class DocumentTable(
                 {
                     if (cell.ColumnIndex == startColumn)
                     {
-                        mergedRoot = new TableCell(
-                            cell.ParagraphIndex,
-                            totalParas,
-                            startColumn,
-                            columnSpan: columnSpan,
-                            rowSpan: rowSpan,
-                            rootCell.Shading,
-                            rootCell.Borders,
-                            isRowSpanContinuation: false,
-                            tables: null,
-                            rootCell.Padding,
-                            rootCell.VerticalAlignment);
+                        mergedRoot = rootCell.Copy(paragraphCount: totalParas, columnSpan: columnSpan, rowSpan: rowSpan,
+                            tables: []);
                         newCells.Add(mergedRoot);
                     }
                     else if (cell.ColumnIndex > startColumn && cell.ColumnIndex < startColumn + columnSpan)
@@ -1192,8 +1182,7 @@ public sealed class DocumentTable(
 
                         for (int h = 1; h < horizontalSplit; h++)
                         {
-                            newCells.Add(Introduced(cell.Copy(paragraphCount: newParagraphsPerSplit, columnIndex: column + h, columnSpan: 1, rowSpan: 1,
-                                isRowSpanContinuation: false, tables: [])));
+                            newCells.Add(Introduced(cell.Blank(cell.ParagraphIndex, newParagraphsPerSplit, column + h)));
                         }
                     }
                     else if (cell.ColumnIndex > column)
@@ -1234,26 +1223,14 @@ public sealed class DocumentTable(
 
                         for (int c = 1; c < cs; c++)
                         {
-                            newCells.Add(Introduced(cell.Copy(paragraphCount: newParagraphsPerSplit, columnIndex: column + c, columnSpan: 1, rowSpan: 1,
-                                isRowSpanContinuation: false, tables: [])));
+                            newCells.Add(Introduced(cell.Blank(cell.ParagraphIndex, newParagraphsPerSplit, column + c)));
                         }
                     }
                     else if (r > row && cell.ColumnIndex == column && cell.IsRowSpanContinuation)
                     {
                         for (int c = 0; c < cs; c++)
                         {
-                            newCells.Add(Introduced(new TableCell(
-                                cell.ParagraphIndex,
-                                newParagraphsPerSplit,
-                                column + c,
-                                columnSpan: 1,
-                                rowSpan: 1,
-                                targetCell.Shading,
-                                targetCell.Borders,
-                                isRowSpanContinuation: false,
-                                tables: null,
-                                targetCell.Padding,
-                                targetCell.VerticalAlignment)));
+                            newCells.Add(Introduced(targetCell.Blank(cell.ParagraphIndex, newParagraphsPerSplit, column + c)));
                         }
                     }
                     else
@@ -1484,6 +1461,7 @@ public sealed class TableCell(
     // Fields, so a copy can take another value.
     private bool _wrapText = wrapText;
     private CellHyperlink? _hyperlink = hyperlink;
+    private CellNote? _note = note;
 
     /// <summary>
     /// A copy of this cell with the values given in place of its own. Everything
@@ -1514,11 +1492,26 @@ public sealed class TableCell(
         return copy;
     }
 
+    /// <summary>
+    /// An empty cell of one position that looks as this one does: its format, but
+    /// not its formula, value, note, link or tables, which stay where they are.
+    /// </summary>
+    internal TableCell Blank(int paragraphIndex, int paragraphCount, int columnIndex)
+    {
+        TableCell copy = Copy(paragraphIndex, paragraphCount, columnIndex, columnSpan: 1, rowSpan: 1,
+            isRowSpanContinuation: false, tables: []);
+        copy.Formula = null;
+        copy.Value = null;
+        copy._hyperlink = null;
+        copy._note = null;
+        return copy;
+    }
+
     /// <summary>Whether text wrapping is enabled for this cell.</summary>
     public bool WrapText { get => _wrapText; init => _wrapText = value; }
 
     /// <summary>Optional user note or comment attached to this cell.</summary>
-    public CellNote? Note { get; init; } = note;
+    public CellNote? Note { get => _note; init => _note = value; }
 
     /// <summary>Optional hyperlink attached to this cell.</summary>
     public CellHyperlink? Hyperlink { get => _hyperlink; init => _hyperlink = value; }
