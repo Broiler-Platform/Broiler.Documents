@@ -42,10 +42,10 @@ public sealed class DocumentSection(
     int? pageNumberStart = null)
 {
     /// <summary>The first paragraph the section holds.</summary>
-    public int ParagraphIndex { get; } = Math.Max(0, paragraphIndex);
+    public int ParagraphIndex { get; private set; } = Math.Max(0, paragraphIndex);
 
     /// <summary>How many consecutive paragraphs, from <see cref="ParagraphIndex"/>, the section holds.</summary>
-    public int ParagraphCount { get; } = Math.Max(0, paragraphCount);
+    public int ParagraphCount { get; private set; } = Math.Max(0, paragraphCount);
 
     /// <summary>The paragraph just past the section.</summary>
     public int ParagraphEnd => ParagraphIndex + ParagraphCount;
@@ -162,6 +162,15 @@ public sealed class DocumentSection(
         return copy;
     }
 
+    /// <summary>This section over other paragraphs.</summary>
+    private DocumentSection WithRange(int index, int count)
+    {
+        var copy = (DocumentSection)MemberwiseClone();
+        copy.ParagraphIndex = Math.Max(0, index);
+        copy.ParagraphCount = Math.Max(0, count);
+        return copy;
+    }
+
     /// <summary>True when <paramref name="paragraphIndex"/> is one of the section's paragraphs.</summary>
     public bool Contains(int paragraphIndex) => paragraphIndex >= ParagraphIndex && paragraphIndex < ParagraphEnd;
 
@@ -202,7 +211,7 @@ public sealed class DocumentSection(
             return this;
 
         (int index, int count) = DocumentTable.ShiftRange(ParagraphIndex, ParagraphCount, at, removed, inserted, affinity);
-        return count <= 0 ? null : new DocumentSection(index, count, ColumnCount, ColumnGap, Page, RunningContent, Background, PageStyles, Hidden, DontBalanceColumns, BreakType, LeftIndent, RightIndent, PageNumberStart) { FootnotesEnding = FootnotesEnding, PageNumberFormat = PageNumberFormat, ColumnSeparator = ColumnSeparator };
+        return count <= 0 ? null : WithRange(index, count);
     }
 
     /// <summary>
@@ -213,21 +222,7 @@ public sealed class DocumentSection(
         if (paragraphOffset == 0)
             return this;
 
-        return new DocumentSection(
-            ParagraphIndex + paragraphOffset,
-            ParagraphCount,
-            ColumnCount,
-            ColumnGap,
-            Page,
-            RunningContent,
-            Background,
-            PageStyles,
-            Hidden,
-            DontBalanceColumns,
-            BreakType,
-            LeftIndent,
-            RightIndent,
-            PageNumberStart) { FootnotesEnding = FootnotesEnding, PageNumberFormat = PageNumberFormat, ColumnSeparator = ColumnSeparator };
+        return WithRange(ParagraphIndex + paragraphOffset, ParagraphCount);
     }
 
     /// <summary>
@@ -238,6 +233,6 @@ public sealed class DocumentSection(
         (int index, int count) = DocumentTable.RelocateRange(ParagraphIndex, ParagraphCount, sourceStart, sourceCount, destinationIndex);
         return count <= 0
             ? null
-            : new DocumentSection(index, count, ColumnCount, ColumnGap, Page, RunningContent, Background, PageStyles, Hidden, DontBalanceColumns, BreakType, LeftIndent, RightIndent, PageNumberStart) { FootnotesEnding = FootnotesEnding, PageNumberFormat = PageNumberFormat, ColumnSeparator = ColumnSeparator };
+            : WithRange(index, count);
     }
 }

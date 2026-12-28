@@ -457,8 +457,8 @@ public sealed class TableGrid
             TableBorder right = c1 <= endColumn ? cell.Borders.Right : TableBorder.None;
             TableBorder bottom = r1 <= endRow ? cell.Borders.Bottom : TableBorder.None;
 
-            TableCell subCell = CopyCell(cell, newCol, newColSpan, newRowSpan,
-                new CellBorders(left, top, right, bottom, cell.Borders.DiagonalDown, cell.Borders.DiagonalUp),
+            TableCell subCell = cell.Copy(columnIndex: newCol, columnSpan: newColSpan, rowSpan: newRowSpan,
+                borders: new CellBorders(left, top, right, bottom, cell.Borders.DiagonalDown, cell.Borders.DiagonalUp),
                 isRowSpanContinuation: false);
             subEntries.Add(new TableCellEntry(newRow, newCol, subCell));
         }
@@ -527,7 +527,8 @@ public sealed class TableGrid
                 ? new TableCellPadding(p.Top, p.Left, p.Bottom, p.Right)
                 : null;
 
-            TableCell newCell = CopyCell(c, entry.Row, c.RowSpan, c.ColumnSpan, borders, padding, isRowSpanContinuation: false);
+            TableCell newCell = c.Copy(columnIndex: entry.Row, columnSpan: c.RowSpan, rowSpan: c.ColumnSpan, borders: borders, padding: padding,
+                isRowSpanContinuation: false);
 
             transposedEntries.Add(new TableCellEntry(entry.Column, entry.Row, newCell));
         }
@@ -558,7 +559,7 @@ public sealed class TableGrid
                 ? new TableCellPadding(p.Right, p.Top, p.Left, p.Bottom)
                 : null;
 
-            TableCell newCell = CopyCell(c, newCol, borders: borders, padding: padding, isRowSpanContinuation: false);
+            TableCell newCell = c.Copy(columnIndex: newCol, borders: borders, padding: padding, isRowSpanContinuation: false);
 
             flippedEntries.Add(new TableCellEntry(entry.Row, newCol, newCell));
         }
@@ -590,7 +591,7 @@ public sealed class TableGrid
                 ? new TableCellPadding(p.Left, p.Bottom, p.Right, p.Top)
                 : null;
 
-            TableCell newCell = CopyCell(c, entry.Column, borders: borders, padding: padding, isRowSpanContinuation: false);
+            TableCell newCell = c.Copy(columnIndex: entry.Column, borders: borders, padding: padding, isRowSpanContinuation: false);
 
             flippedEntries.Add(new TableCellEntry(newRow, entry.Column, newCell));
         }
@@ -615,7 +616,7 @@ public sealed class TableGrid
             if (r0 < target && r0 + rs > target)
             {
                 // Expands across the inserted row
-                TableCell updated = CopyCell(c, rowSpan: rs + 1);
+                TableCell updated = c.Copy(rowSpan: rs + 1);
                 newEntries.Add(new TableCellEntry(r0, entry.Column, updated));
             }
             else if (r0 >= target)
@@ -654,13 +655,13 @@ public sealed class TableGrid
             }
             else if (r0 < atIndex && r0 + rs > atIndex)
             {
-                TableCell updated = CopyCell(c, rowSpan: rs - 1);
+                TableCell updated = c.Copy(rowSpan: rs - 1);
                 newEntries.Add(new TableCellEntry(r0, entry.Column, updated));
             }
             else if (r0 == atIndex && rs > 1)
             {
                 // Starts on deleted row but extends below: shift down to atIndex with reduced span
-                TableCell updated = CopyCell(c, rowSpan: rs - 1);
+                TableCell updated = c.Copy(rowSpan: rs - 1);
                 newEntries.Add(new TableCellEntry(atIndex, entry.Column, updated));
             }
             else if (r0 > atIndex)
@@ -692,12 +693,12 @@ public sealed class TableGrid
 
             if (c0 < target && c0 + cs > target)
             {
-                TableCell updated = CopyCell(c, c0, columnSpan: cs + 1);
+                TableCell updated = c.Copy(columnIndex: c0, columnSpan: cs + 1);
                 newEntries.Add(new TableCellEntry(entry.Row, c0, updated));
             }
             else if (c0 >= target)
             {
-                TableCell updated = CopyCell(c, c0 + 1);
+                TableCell updated = c.Copy(columnIndex: c0 + 1);
                 newEntries.Add(new TableCellEntry(entry.Row, c0 + 1, updated));
             }
             else
@@ -738,17 +739,17 @@ public sealed class TableGrid
             }
             else if (c0 < atIndex && c0 + cs > atIndex)
             {
-                TableCell updated = CopyCell(c, c0, columnSpan: cs - 1);
+                TableCell updated = c.Copy(columnIndex: c0, columnSpan: cs - 1);
                 newEntries.Add(new TableCellEntry(entry.Row, c0, updated));
             }
             else if (c0 == atIndex && cs > 1)
             {
-                TableCell updated = CopyCell(c, atIndex, columnSpan: cs - 1);
+                TableCell updated = c.Copy(columnIndex: atIndex, columnSpan: cs - 1);
                 newEntries.Add(new TableCellEntry(entry.Row, atIndex, updated));
             }
             else if (c0 > atIndex)
             {
-                TableCell updated = CopyCell(c, c0 - 1);
+                TableCell updated = c.Copy(columnIndex: c0 - 1);
                 newEntries.Add(new TableCellEntry(entry.Row, c0 - 1, updated));
             }
             else
@@ -962,13 +963,6 @@ public sealed class TableGrid
 
         return new TableGrid(rowCount, columnCount, widths, sparseSlots, flatCache, entries, cellRanges, distinctCells);
     }
-
-    private static TableCell CopyCell(TableCell cell, int? column = null, int? columnSpan = null, int? rowSpan = null,
-        CellBorders? borders = null, TableCellPadding? padding = null, bool? isRowSpanContinuation = null) =>
-        new(cell.ParagraphIndex, cell.ParagraphCount, column ?? cell.ColumnIndex, columnSpan ?? cell.ColumnSpan,
-            rowSpan ?? cell.RowSpan, cell.Shading, borders ?? cell.Borders, isRowSpanContinuation ?? cell.IsRowSpanContinuation,
-            cell.Tables, padding ?? cell.Padding, cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value,
-            cell.WrapText, cell.Note, cell.Hyperlink);
 
     private static int EndWithin(int start, int span, int bound) =>
         (int)Math.Min(bound, (long)start + span);
