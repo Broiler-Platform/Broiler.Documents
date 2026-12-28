@@ -1149,7 +1149,9 @@ public static class TableFormulaEngine
 
     // What one evaluation may spend on reading cells and following references. A
     // cell read once for several aggregates counts once (RangeAggregateCache).
-    private const int MaxEvaluationWork = 4_000_000;
+    // It lets each of 5,000 rows look through all 5,000, and stops a hostile table
+    // after a few seconds.
+    private const int MaxEvaluationWork = 30_000_000;
 
     private sealed class FormulaWorkLimitException : Exception;
 

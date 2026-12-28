@@ -687,6 +687,19 @@ public class TableFormulaTests
     }
 
     [Fact]
+    public void A_Conditional_Count_Over_A_Long_Column_Fits_In_Every_Row()
+    {
+        const int rows = 2500;
+        DocumentTable table = NumberedRows(rows, row => $"=COUNTIF(A$1:A${rows},A{row})");
+
+        TableEvaluationResult result = TableFormulaEngine.Evaluate(table);
+
+        Assert.Empty(result.Errors);
+        Assert.Equal(1, result[0, 1].Number);
+        Assert.Equal(1, result[rows - 1, 1].Number);
+    }
+
+    [Fact]
     public void Range_Aggregates_Do_Not_Depend_On_The_Order_Of_Their_Lengths()
     {
         const int rows = 200;
