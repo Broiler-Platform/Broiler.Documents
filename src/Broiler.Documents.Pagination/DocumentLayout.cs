@@ -602,191 +602,13 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
         var numbering = new ListNumberer();
         _lists = numbering;
 
-        // The footnotes cited on the page being filled, and how much of the
-        // foot of its text they take. The text's foot moves up by that much as
-        // each is cited, so everything below that measures room against
-        // contentBottom leaves room for them. A note is set on the page where
-        // it is first cited; in a continuous render, which has no page foot,
-        // footnotes follow the body with the endnotes. A note too tall for the
-        // room left under the line that cites it is split: what fits stays on
-        // that page and the rest continues at the foot of the next page, above
-        // that page's own notes (LibreOffice's footnote follow frames;
-        // quo_vadis_footnote.fodt, ergo_sum_footnote.fodt).
-        var pageNotes = new List<NotePart>();
-        var noteCarry = new List<NotePart>();
-        var placedNotes = new HashSet<DocumentNote>(ReferenceEqualityComparer.Instance);
-        var sectionNoteEnds = new Dictionary<SectionFootnotes, (int End, int Order)>();
-        foreach (DocumentSection section in document.Sections)
-            foreach (SectionFootnotes collection in section.FootnotesEnding)
-                sectionNoteEnds[collection] = (section.ParagraphEnd, sectionNoteEnds.Count);
-        var sectionNotes = sectionNoteEnds.Count == 0
-            ? new Queue<(int End, DocumentNote[] Notes)>()
-            : new Queue<(int End, DocumentNote[] Notes)>(visibleNotes
-                .Where(note => note.Section is not null && sectionNoteEnds.ContainsKey(note.Section))
-                .GroupBy(note => note.Section!)
-                .OrderBy(group => sectionNoteEnds[group.Key])
-                .Select(group => (End: sectionNoteEnds[group.Key].End, Notes: group.ToArray())));
-
+        // Notes a section collects at its end stand there; the other footnotes
+        // stand at the foot of the page that cites them, and the text's foot
+        // moves up as each is taken.
+        Dictionary<SectionFootnotes, (int End, int Order)> sectionNoteEnds = CollectedNoteEnds(document.Sections);
+        Queue<(int End, DocumentNote[] Notes)> sectionNotes = CollectedNotes(visibleNotes, sectionNoteEnds);
         bool IsCollected(DocumentNote note) => note.Section is not null && sectionNoteEnds.ContainsKey(note.Section);
-        double noteArea = 0;
-
-        // The height the footnotes cited in these lines would add to the page.
-        double NotesHeight(IEnumerable<LayoutLine> lines)
-        {
-            if (setup.Continuous)
-                return 0;
-
-            double height = 0;
-            bool first = pageNotes.Count == 0;
-            foreach (DocumentNote note in CitedNotes(lines))
-            {
-                if (note.Kind != NoteKind.Footnote || IsCollected(note) || placedNotes.Contains(note))
-                    continue;
-
-                if (first)
-                {
-                    height += SeparatorBlock;
-                    first = false;
-                }
-
-                height += NoteBlockFor(note, setup).Height;
-            }
-
-            return height;
-        }
-
-        // Takes the footnotes cited in lines just placed onto the page;
-        // cutShort when they are part of a row that could have been cut
-        // shorter on this page to leave its notes room.
-        void TakeNotes(IEnumerable<LayoutLine> lines, bool cutShort = false)
-        {
-            if (setup.Continuous)
-                return;
-
-            double citedBottom = double.NegativeInfinity;
-            foreach (LayoutLine line in lines)
-                citedBottom = Math.Max(citedBottom, line.Top + line.Height);
-            foreach (DocumentNote note in CitedNotes(lines))
-            {
-                if (note.Kind != NoteKind.Footnote || IsCollected(note) || !placedNotes.Add(note))
-                    continue;
-
-                NoteBlock block = NoteBlockFor(note, setup);
-                double separator = pageNotes.Count == 0 ? SeparatorBlock : 0;
-                int end = block.Lines.Count;
-                // A note keeps what fits under the text that cites it and in
-                // the share of the page notes may take, and continues on the
-                // next page; after a note that already continues there, it goes
-                // there whole. A note with no room at all goes on whole: its
-                // citation could not move (Cool16072_rowWithOwnFootnoteKeepsThePage.fodt).
-                // A row that could have been cut shorter to leave the note room
-                // is not cut for it, and its note is set whole under it as before.
-                double room = Math.Min(contentBottom - citedBottom, FootnoteRoom()) - separator;
-                if (end > 0 && block.Height > room)
-                {
-                    int fit = noteCarry.Count > 0 ? 0 : NoteLinesThatFit(block, 0, room, atLeastOne: false);
-                    end = fit == 0 && cutShort && noteCarry.Count == 0 ? block.Lines.Count : fit;
-                }
-                if (end == 0)
-                {
-                    noteCarry.Add(new NotePart(block, 0, block.Lines.Count));
-                    continue;
-                }
-
-                double height = NotePartHeight(block, 0, end) + separator;
-                pageNotes.Add(new NotePart(block, 0, end));
-                noteArea += height;
-                contentBottom -= height;
-                if (end < block.Lines.Count)
-                    noteCarry.Add(new NotePart(block, end, block.Lines.Count));
-            }
-        }
-
-        // How much more of the page the footnotes may take.
-        double FootnoteRoom() => (contentBottom + noteArea - pageTop) * MaxFootnoteShare - noteArea;
-
-        // Sets what was carried over from the page before at the foot of a new
-        // page, before anything cited on it, as much as fits.
-        void TakeCarriedNotes()
-        {
-            if (noteCarry.Count == 0)
-                return;
-
-            NotePart[] carried = [.. noteCarry];
-            noteCarry.Clear();
-            foreach (NotePart part in carried)
-            {
-                NoteBlock block = part.Block;
-                double separator = pageNotes.Count == 0 ? SeparatorBlock : 0;
-                int end = noteCarry.Count > 0 ? part.First
-                    : NoteLinesThatFit(block, part.First, Math.Min(contentBottom - pageTop, FootnoteRoom()) - separator, pageNotes.Count == 0);
-                if (end == part.First)
-                {
-                    noteCarry.Add(part);
-                    continue;
-                }
-
-                double height = NotePartHeight(block, part.First, end) + separator;
-                pageNotes.Add(part with { End = end });
-                noteArea += height;
-                contentBottom -= height;
-                if (end < part.End)
-                    noteCarry.Add(part with { First = end });
-            }
-        }
-
-        // Sets the page's footnotes at the foot of its text, under their line.
-        void SetNotes()
-        {
-            if (pageNotes.Count == 0)
-                return;
-
-            double foot = contentBottom + noteArea;
-            double top = foot - noteArea;
-            double left = _frame?.Left ?? setup.ContentLeftPoints;
-            double width = _frame?.Width ?? setup.ContentWidthPoints;
-            if (_drawsNoteSeparator)
-            {
-                currentCells.Add(new LayoutCell(
-                    new BRect(left, top + SeparatorGap, width * SeparatorWidthRatio, SeparatorThickness),
-                    _settings.DefaultForeground,
-                    default));
-            }
-
-            double noteTop = top + SeparatorBlock;
-            foreach (NotePart part in pageNotes)
-            {
-                NoteBlock block = part.Block;
-                double shiftX = left - block.OriginX;
-                bool whole = part.First == 0 && part.End == block.Lines.Count;
-                double start = whole || part.First >= block.Lines.Count ? 0 : block.Lines[part.First].Offset;
-                double partHeight = NotePartHeight(block, part.First, part.End);
-                for (int i = part.First; i < part.End; i++)
-                {
-                    (LayoutLine line, double offset) = block.Lines[i];
-                    line.Top = noteTop + offset - start;
-                    line.Shift(shiftX);
-                    currentLines.Add(line);
-                }
-
-                foreach ((LayoutCell cell, double offset) in block.Cells)
-                {
-                    double cellTop = offset + cell.Bounds.Top;
-                    if (!whole && (cellTop < start || cellTop >= start + partHeight))
-                        continue;
-                    currentCells.Add(new LayoutCell(
-                        new BRect(cell.Bounds.Left + shiftX, noteTop + cellTop - start,
-                            cell.Bounds.Width, cell.Bounds.Height),
-                        cell.Shading, cell.Borders));
-                }
-
-                noteTop += partHeight;
-            }
-
-            contentBottom = foot;
-            noteArea = 0;
-            pageNotes.Clear();
-        }
+        var footnotes = new PageFootnotes(this, IsCollected);
 
         void BreakPage(bool columnOverflow = false, bool parityBlank = false)
         {
@@ -794,7 +616,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             if (truncated)
                 return;
 
-            SetNotes();
+            contentBottom = footnotes.Set(setup, contentBottom, currentLines, currentCells);
             AddColumnSeparators(columnOverflow ? contentBottom : Math.Max(regionDepth, y));
             PaintSectionUntil(contentBottom);
             var inlineLines = new List<LayoutLine>(currentLines);
@@ -847,7 +669,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             // sequence. Rebuild the text columns after that selection.
             columns = ColumnsOf(region, owner);
             y = pageTop;
-            TakeCarriedNotes();
+            contentBottom = footnotes.TakeCarried(pageTop, contentBottom);
             paintedSection = region;
             paintTop = y;
             regionTop = y;
@@ -1340,7 +1162,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             int linesFrom = currentLines.Count;
             int cellsFrom = currentCells.Count;
             row.PlaceAt(y, columns.Offset(column) + tableAside, currentLines, currentCells, _paragraphTops);
-            TakeNotes(currentLines.Skip(linesFrom), row.CanSplit);
+            contentBottom = footnotes.Take(currentLines.Skip(linesFrom), setup, pageTop, contentBottom, row.CanSplit);
             if (region is not null && columns.Count > 1)
             {
                 regionLines.Add(new FlowItem(
@@ -1678,7 +1500,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                             ContinueTable(inHeader, row);
                         if (truncated)
                             break;
-                        if (y + row.Height > contentBottom - NotesHeight(row.Lines))
+                        if (y + row.Height > contentBottom - footnotes.HeightOf(row.Lines, setup))
                         {
                             bool hasNestedTables = row.Contents.Any(c => c.Cell is not null && c.Cell.Tables.Count > 0);
                             bool canSplitRow = !inHeader
@@ -1963,7 +1785,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                     currentLines.Skip(columnStart).Any(line => line.ParagraphIndex == paragraphIndex - 1);
                 if ((style.KeepTogether || style.KeepWithNext) && !continuesKeptRun &&
                     required <= capacity &&
-                    y + spacingBefore + required > contentBottom - NotesHeight(composed.Lines) &&
+                    y + spacingBefore + required > contentBottom - footnotes.HeightOf(composed.Lines, setup) &&
                     ColumnHasContent())
                 {
                     regionUnbalanced = true;
@@ -2148,7 +1970,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                 // A line that cites a footnote needs room for the note at the
                 // foot of the page as well as for itself.
                 double room = line.Height - (_styleDefaults.ProportionalSpacingRunsPastBottom ? line.ProportionalExtra : 0);
-                if (y + room > contentBottom - NotesHeight([line]) && (ColumnHasContent() || y > pageTop + 0.01) && !heldByOwnShapes)
+                if (y + room > contentBottom - footnotes.HeightOf([line], setup) && (ColumnHasContent() || y > pageTop + 0.01) && !heldByOwnShapes)
                 {
                     // A paragraph that moves on whole takes the shapes anchored
                     // to it along: they are not drawn on the page it left, and
@@ -2205,7 +2027,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                     line.BorderJoinsPrevious = first && joinsAbove;
                 }
                 currentLines.Add(line);
-                TakeNotes([line]);
+                contentBottom = footnotes.Take([line], setup, pageTop, contentBottom);
                 y += line.Height;
 
                 // What balancing needs to share the lines out again: the space
@@ -2310,10 +2132,10 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
 
         // A floating table that ran past the last page of text still has rows
         // to stand on the pages after it.
-        while ((floatCarry.Count > 0 || noteCarry.Count > 0) && !truncated)
+        while ((floatCarry.Count > 0 || footnotes.HasMore) && !truncated)
             BreakPage();
 
-        SetNotes();
+        contentBottom = footnotes.Set(setup, contentBottom, currentLines, currentCells);
         AddColumnSeparators(Math.Max(regionDepth, y));
         var finalInlineLines = new List<LayoutLine>(currentLines);
         var finalInlineCells = new List<LayoutCell>(currentCells);
