@@ -99,24 +99,22 @@ public sealed class DocumentTable(
     public const double DefaultCellPadding = 5.4;
 
     /// <summary>The document paragraph the table starts at.</summary>
-    public int ParagraphIndex { get; } = Math.Max(0, paragraphIndex);
+    public int ParagraphIndex { get; private set; } = Math.Max(0, paragraphIndex);
 
     /// <summary>How many paragraphs the table covers, cells and nested tables together.</summary>
-    public int ParagraphCount { get; } = Math.Max(0, paragraphCount);
+    public int ParagraphCount { get; private set; } = Math.Max(0, paragraphCount);
 
     /// <summary>One past the last paragraph the table covers.</summary>
     public int ParagraphEnd => ParagraphIndex + ParagraphCount;
 
-    public IReadOnlyList<TableRow> Rows { get; } =
-        rows is null || rows.Count == 0 ? [] : Array.AsReadOnly<TableRow>([.. rows]);
+    public IReadOnlyList<TableRow> Rows { get; private set; } = Snapshot(rows);
 
     /// <summary>
     /// The grid's column widths in points, empty when the document stated none.
     /// A renderer with no widths divides the space it has evenly, which is what a
     /// word processor does with a table that states no grid.
     /// </summary>
-    public IReadOnlyList<double> ColumnWidths { get; } =
-        columnWidths is null || columnWidths.Count == 0 ? [] : Array.AsReadOnly<double>([.. columnWidths]);
+    public IReadOnlyList<double> ColumnWidths { get; private set; } = Snapshot(columnWidths);
 
     /// <summary>The space between a cell's edge and its text, in points.</summary>
     public double CellPadding { get; } = Math.Max(0, cellPadding);
@@ -146,7 +144,7 @@ public sealed class DocumentTable(
     public bool KeepTogether { get; } = keepTogether;
 
     /// <summary>Optional sheet or table name (e.g. "Sheet1" or "Sales").</summary>
-    public string? Name { get; } = name;
+    public string? Name { get; private set; } = name;
 
     /// <summary>
     /// Space above the table, in points, as a paragraph has above it: ODF's
@@ -201,39 +199,23 @@ public sealed class DocumentTable(
     internal DocumentTable WithStructure(int index, int count, IReadOnlyList<TableRow> rows, IReadOnlyList<double>? widths) =>
         CopyStructure(index, count, rows, widths, Name);
 
-    private DocumentTable CopyStructure(int index, int count, IReadOnlyList<TableRow> rows, IReadOnlyList<double>? widths, string? newName) =>
-        new DocumentTable(
-            index,
-            count,
-            rows,
-            widths,
-            CellPadding,
-            Position,
-            KeepWithNext,
-            PreferredWidth,
-            WidthPercent,
-            Alignment,
-            LeftIndent,
-            PageBreakBefore,
-            ColumnBreakBefore,
-            AutoFit,
-            KeepTogether,
-            newName,
-            SpacingBefore,
-            SpacingAfter)
-        {
-            ShowGridlines = ShowGridlines,
-            FrozenRows = FrozenRows,
-            FrozenColumns = FrozenColumns,
-            SplitRows = SplitRows,
-            SplitColumns = SplitColumns,
-            ConditionalFormats = ConditionalFormats,
-            DataValidations = DataValidations,
-            AutoFilter = AutoFilter,
-            SummaryRowsBelow = SummaryRowsBelow,
-            SummaryColumnsRight = SummaryColumnsRight,
-            Columns = Columns,
-        };
+    private DocumentTable CopyStructure(int index, int count, IReadOnlyList<TableRow> rows, IReadOnlyList<double>? widths, string? newName)
+    {
+        var copy = (DocumentTable)MemberwiseClone();
+        copy.ParagraphIndex = Math.Max(0, index);
+        copy.ParagraphCount = Math.Max(0, count);
+        copy.Rows = Snapshot(rows);
+        copy.ColumnWidths = Snapshot(widths);
+        copy.Name = newName;
+
+        // The grid is this table's; the copy makes its own.
+        copy._grid = null;
+        copy._gridLock = null;
+        return copy;
+    }
+
+    private static IReadOnlyList<T> Snapshot<T>(IReadOnlyList<T>? items) =>
+        items is null || items.Count == 0 ? [] : Array.AsReadOnly<T>([.. items]);
 
     /// <summary>The inline table's width within its containing text area.</summary>
     public double WidthIn(double available)
@@ -664,18 +646,7 @@ public sealed class DocumentTable(
                     }
                 }
 
-                remappedCells.Add(new TableCell(
-                    newIdx,
-                    newCnt,
-                    cell.ColumnIndex,
-                    cell.ColumnSpan,
-                    cell.RowSpan,
-                    cell.Shading,
-                    cell.Borders,
-                    cell.IsRowSpanContinuation,
-                    relocatedTables,
-                    cell.Padding,
-                    cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                remappedCells.Add(cell.Copy(paragraphIndex: newIdx, paragraphCount: newCnt, tables: relocatedTables));
             }
             remappedRows.Add(row.WithCells(remappedCells));
         }
@@ -717,18 +688,7 @@ public sealed class DocumentTable(
             int running = insertAt;
             foreach (TableCell cell in row.Cells)
             {
-                anchoredCells.Add(new TableCell(
-                    running,
-                    cell.ParagraphCount,
-                    cell.ColumnIndex,
-                    cell.ColumnSpan,
-                    cell.RowSpan,
-                    cell.Shading,
-                    cell.Borders,
-                    cell.IsRowSpanContinuation,
-                    cell.Tables,
-                    cell.Padding,
-                    cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                anchoredCells.Add(cell.Copy(paragraphIndex: running));
                 if (!cell.IsRowSpanContinuation)
                     running += cell.ParagraphCount;
             }
@@ -757,18 +717,7 @@ public sealed class DocumentTable(
             {
                 if (r + cell.RowSpan > target)
                 {
-                    updatedCells.Add(new TableCell(
-                        cell.ParagraphIndex,
-                        cell.ParagraphCount,
-                        cell.ColumnIndex,
-                        cell.ColumnSpan,
-                        cell.RowSpan + 1,
-                        cell.Shading,
-                        cell.Borders,
-                        cell.IsRowSpanContinuation,
-                        cell.Tables,
-                        cell.Padding,
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                    updatedCells.Add(cell.Copy(rowSpan: cell.RowSpan + 1));
                 }
                 else
                 {
@@ -882,18 +831,7 @@ public sealed class DocumentTable(
 
                 if (c0 < target && c0 + cs > target)
                 {
-                    newCells.Add(new TableCell(
-                        cell.ParagraphIndex,
-                        cell.ParagraphCount,
-                        c0,
-                        columnSpan: cs + 1,
-                        cell.RowSpan,
-                        cell.Shading,
-                        cell.Borders,
-                        cell.IsRowSpanContinuation,
-                        cell.Tables,
-                        cell.Padding,
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                    newCells.Add(cell.Copy(columnIndex: c0, columnSpan: cs + 1));
                     insertedInRow = true;
                 }
                 else if (c0 >= target)
@@ -903,18 +841,7 @@ public sealed class DocumentTable(
                         newCells.Add(new TableCell(0, paragraphsPerCell, columnIndex: target));
                         insertedInRow = true;
                     }
-                    newCells.Add(new TableCell(
-                        cell.ParagraphIndex,
-                        cell.ParagraphCount,
-                        columnIndex: c0 + 1,
-                        cell.ColumnSpan,
-                        cell.RowSpan,
-                        cell.Shading,
-                        cell.Borders,
-                        cell.IsRowSpanContinuation,
-                        cell.Tables,
-                        cell.Padding,
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                    newCells.Add(cell.Copy(columnIndex: c0 + 1));
                 }
                 else
                 {
@@ -948,18 +875,7 @@ public sealed class DocumentTable(
                     relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
                 }
 
-                reanchoredCells.Add(new TableCell(
-                    newStart,
-                    cellCount,
-                    cell.ColumnIndex,
-                    cell.ColumnSpan,
-                    cell.RowSpan,
-                    cell.Shading,
-                    cell.Borders,
-                    cell.IsRowSpanContinuation,
-                    relocatedTables,
-                    cell.Padding,
-                    cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                reanchoredCells.Add(cell.Copy(paragraphIndex: newStart, paragraphCount: cellCount, tables: relocatedTables));
 
                 running += cellCount;
             }
@@ -1005,48 +921,15 @@ public sealed class DocumentTable(
                 }
                 else if (c0 < atIndex && c0 + cs > atIndex)
                 {
-                    newCells.Add(new TableCell(
-                        cell.ParagraphIndex,
-                        cell.ParagraphCount,
-                        c0,
-                        columnSpan: cs - 1,
-                        cell.RowSpan,
-                        cell.Shading,
-                        cell.Borders,
-                        cell.IsRowSpanContinuation,
-                        cell.Tables,
-                        cell.Padding,
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                    newCells.Add(cell.Copy(columnIndex: c0, columnSpan: cs - 1));
                 }
                 else if (c0 == atIndex && cs > 1)
                 {
-                    newCells.Add(new TableCell(
-                        cell.ParagraphIndex,
-                        cell.ParagraphCount,
-                        c0,
-                        columnSpan: cs - 1,
-                        cell.RowSpan,
-                        cell.Shading,
-                        cell.Borders,
-                        cell.IsRowSpanContinuation,
-                        cell.Tables,
-                        cell.Padding,
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                    newCells.Add(cell.Copy(columnIndex: c0, columnSpan: cs - 1));
                 }
                 else if (c0 > atIndex)
                 {
-                    newCells.Add(new TableCell(
-                        cell.ParagraphIndex,
-                        cell.ParagraphCount,
-                        columnIndex: c0 - 1,
-                        cell.ColumnSpan,
-                        cell.RowSpan,
-                        cell.Shading,
-                        cell.Borders,
-                        cell.IsRowSpanContinuation,
-                        cell.Tables,
-                        cell.Padding,
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                    newCells.Add(cell.Copy(columnIndex: c0 - 1));
                 }
                 else
                 {
@@ -1074,18 +957,7 @@ public sealed class DocumentTable(
                     relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
                 }
 
-                reanchoredCells.Add(new TableCell(
-                    newStart,
-                    cellCount,
-                    cell.ColumnIndex,
-                    cell.ColumnSpan,
-                    cell.RowSpan,
-                    cell.Shading,
-                    cell.Borders,
-                    cell.IsRowSpanContinuation,
-                    relocatedTables,
-                    cell.Padding,
-                    cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                reanchoredCells.Add(cell.Copy(paragraphIndex: newStart, paragraphCount: cellCount, tables: relocatedTables));
 
                 running += cellCount;
             }
@@ -1254,18 +1126,7 @@ public sealed class DocumentTable(
                     }
                 }
 
-                reanchoredCells.Add(new TableCell(
-                    newStart,
-                    cellCount,
-                    cell.ColumnIndex,
-                    cell.ColumnSpan,
-                    cell.RowSpan,
-                    cell.Shading,
-                    cell.Borders,
-                    cell.IsRowSpanContinuation,
-                    relocatedTables,
-                    cell.Padding,
-                    cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                reanchoredCells.Add(cell.Copy(paragraphIndex: newStart, paragraphCount: cellCount, tables: relocatedTables));
 
                 running += cellCount;
             }
@@ -1325,50 +1186,19 @@ public sealed class DocumentTable(
                 {
                     if (cell.ColumnIndex == column && !cell.IsRowSpanContinuation)
                     {
-                        var root = new TableCell(
-                            cell.ParagraphIndex,
-                            Math.Max(1, cell.ParagraphCount),
-                            column,
-                            columnSpan: 1,
-                            rowSpan: 1,
-                            cell.Shading,
-                            cell.Borders,
-                            isRowSpanContinuation: false,
-                            cell.Tables,
-                            cell.Padding,
-                            cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink);
+                        var root = cell.Copy(paragraphCount: Math.Max(1, cell.ParagraphCount), columnIndex: column, columnSpan: 1, rowSpan: 1,
+                            isRowSpanContinuation: false);
                         newCells.Add(cell.ParagraphCount == 0 ? Introduced(root) : root);
 
                         for (int h = 1; h < horizontalSplit; h++)
                         {
-                            newCells.Add(Introduced(new TableCell(
-                                cell.ParagraphIndex,
-                                newParagraphsPerSplit,
-                                column + h,
-                                columnSpan: 1,
-                                rowSpan: 1,
-                                cell.Shading,
-                                cell.Borders,
-                                isRowSpanContinuation: false,
-                                tables: null,
-                                cell.Padding,
-                                cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink)));
+                            newCells.Add(Introduced(cell.Copy(paragraphCount: newParagraphsPerSplit, columnIndex: column + h, columnSpan: 1, rowSpan: 1,
+                                isRowSpanContinuation: false, tables: [])));
                         }
                     }
                     else if (cell.ColumnIndex > column)
                     {
-                        newCells.Add(new TableCell(
-                            cell.ParagraphIndex,
-                            cell.ParagraphCount,
-                            columnIndex: cell.ColumnIndex + horizontalSplit - 1,
-                            cell.ColumnSpan,
-                            cell.RowSpan,
-                            cell.Shading,
-                            cell.Borders,
-                            cell.IsRowSpanContinuation,
-                            cell.Tables,
-                            cell.Padding,
-                            cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                        newCells.Add(cell.Copy(columnIndex: cell.ColumnIndex + horizontalSplit - 1));
                     }
                     else
                     {
@@ -1398,34 +1228,14 @@ public sealed class DocumentTable(
                 {
                     if (r == row && cell.ColumnIndex == column)
                     {
-                        var root = new TableCell(
-                            cell.ParagraphIndex,
-                            Math.Max(1, cell.ParagraphCount),
-                            column,
-                            columnSpan: 1,
-                            rowSpan: 1,
-                            cell.Shading,
-                            cell.Borders,
-                            isRowSpanContinuation: false,
-                            cell.Tables,
-                            cell.Padding,
-                            cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink);
+                        var root = cell.Copy(paragraphCount: Math.Max(1, cell.ParagraphCount), columnIndex: column, columnSpan: 1, rowSpan: 1,
+                            isRowSpanContinuation: false);
                         newCells.Add(cell.ParagraphCount == 0 ? Introduced(root) : root);
 
                         for (int c = 1; c < cs; c++)
                         {
-                            newCells.Add(Introduced(new TableCell(
-                                cell.ParagraphIndex,
-                                newParagraphsPerSplit,
-                                column + c,
-                                columnSpan: 1,
-                                rowSpan: 1,
-                                cell.Shading,
-                                cell.Borders,
-                                isRowSpanContinuation: false,
-                                tables: null,
-                                cell.Padding,
-                                cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink)));
+                            newCells.Add(Introduced(cell.Copy(paragraphCount: newParagraphsPerSplit, columnIndex: column + c, columnSpan: 1, rowSpan: 1,
+                                isRowSpanContinuation: false, tables: [])));
                         }
                     }
                     else if (r > row && cell.ColumnIndex == column && cell.IsRowSpanContinuation)
@@ -1485,18 +1295,7 @@ public sealed class DocumentTable(
                         relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
                     }
 
-                    reanchoredCells.Add(new TableCell(
-                        newStart,
-                        cellCount,
-                        cell.ColumnIndex,
-                        cell.ColumnSpan,
-                        cell.RowSpan,
-                        cell.Shading,
-                        cell.Borders,
-                        cell.IsRowSpanContinuation,
-                        relocatedTables,
-                        cell.Padding,
-                        cell.VerticalAlignment, cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink));
+                    reanchoredCells.Add(cell.Copy(paragraphIndex: newStart, paragraphCount: cellCount, tables: relocatedTables));
 
                     if (paragraphSources is not null)
                     {
@@ -1558,8 +1357,7 @@ public sealed class TableRow(IReadOnlyList<TableCell> cells, bool isHeader = fal
     /// <summary>Whether this row or its group is collapsed.</summary>
     public bool IsCollapsed { get; init; } = isCollapsed;
 
-    public IReadOnlyList<TableCell> Cells { get; } =
-        cells is null || cells.Count == 0 ? [] : Array.AsReadOnly<TableCell>([.. cells]);
+    public IReadOnlyList<TableCell> Cells { get; private set; } = Snapshot(cells);
 
     /// <summary>True for a row the document marks as repeating at the top of a page.</summary>
     public bool IsHeader { get; } = isHeader;
@@ -1601,8 +1399,15 @@ public sealed class TableRow(IReadOnlyList<TableCell> cells, bool isHeader = fal
     /// <summary>Prevent page breaks between this row and the next row when both fit on a page.</summary>
     public bool KeepWithNext { get; } = keepWithNext;
 
-    internal TableRow WithCells(IReadOnlyList<TableCell> cells) =>
-        new(cells, IsHeader, MinHeight, CanSplit, ExactHeight, KeepWithNext, IsHidden, OutlineLevel, IsCollapsed);
+    internal TableRow WithCells(IReadOnlyList<TableCell> cells)
+    {
+        var copy = (TableRow)MemberwiseClone();
+        copy.Cells = Snapshot(cells);
+        return copy;
+    }
+
+    private static IReadOnlyList<TableCell> Snapshot(IReadOnlyList<TableCell>? cells) =>
+        cells is null || cells.Count == 0 ? [] : Array.AsReadOnly<TableCell>([.. cells]);
 
     internal TableRow Shifted(int at, int removed, int inserted, RangeAffinity affinity = RangeAffinity.Default)
     {
@@ -1676,82 +1481,89 @@ public sealed class TableCell(
     {
     }
 
+    // Fields, so a copy can take another value.
+    private bool _wrapText = wrapText;
+    private CellHyperlink? _hyperlink = hyperlink;
+
+    /// <summary>
+    /// A copy of this cell with the values given in place of its own. Everything
+    /// else comes along by itself, whatever is added to a cell later.
+    /// </summary>
+    internal TableCell Copy(
+        int? paragraphIndex = null,
+        int? paragraphCount = null,
+        int? columnIndex = null,
+        int? columnSpan = null,
+        int? rowSpan = null,
+        CellBorders? borders = null,
+        TableCellPadding? padding = null,
+        bool? isRowSpanContinuation = null,
+        IReadOnlyList<DocumentTable>? tables = null)
+    {
+        var copy = (TableCell)MemberwiseClone();
+        copy.ParagraphIndex = Math.Max(0, paragraphIndex ?? ParagraphIndex);
+        copy.ParagraphCount = Math.Max(0, paragraphCount ?? ParagraphCount);
+        copy.ColumnIndex = Math.Max(0, columnIndex ?? ColumnIndex);
+        copy.ColumnSpan = Math.Max(1, columnSpan ?? ColumnSpan);
+        copy.RowSpan = Math.Max(1, rowSpan ?? RowSpan);
+        copy.Borders = borders ?? Borders;
+        copy.Padding = padding ?? Padding;
+        copy.IsRowSpanContinuation = isRowSpanContinuation ?? IsRowSpanContinuation;
+        if (tables is not null)
+            copy.Tables = [.. tables];
+        return copy;
+    }
+
     /// <summary>Whether text wrapping is enabled for this cell.</summary>
-    public bool WrapText { get; init; } = wrapText;
+    public bool WrapText { get => _wrapText; init => _wrapText = value; }
 
     /// <summary>Optional user note or comment attached to this cell.</summary>
     public CellNote? Note { get; init; } = note;
 
     /// <summary>Optional hyperlink attached to this cell.</summary>
-    public CellHyperlink? Hyperlink { get; init; } = hyperlink;
+    public CellHyperlink? Hyperlink { get => _hyperlink; init => _hyperlink = value; }
 
     /// <summary>Returns a copy of this cell with the specified text wrap setting.</summary>
-    public TableCell WithWrapText(bool wrap) =>
-        new TableCell(
-            ParagraphIndex,
-            ParagraphCount,
-            ColumnIndex,
-            ColumnSpan,
-            RowSpan,
-            Shading,
-            Borders,
-            IsRowSpanContinuation,
-            Tables,
-            Padding,
-            VerticalAlignment,
-            Formula,
-            NumberFormat,
-            Value,
-            wrap,
-            Note,
-            Hyperlink);
+    public TableCell WithWrapText(bool wrap)
+    {
+        TableCell copy = Copy();
+        copy._wrapText = wrap;
+        return copy;
+    }
 
     /// <summary>Returns a copy of this cell with the specified hyperlink.</summary>
-    public TableCell WithHyperlink(CellHyperlink? link) =>
-        new TableCell(
-            ParagraphIndex,
-            ParagraphCount,
-            ColumnIndex,
-            ColumnSpan,
-            RowSpan,
-            Shading,
-            Borders,
-            IsRowSpanContinuation,
-            Tables,
-            Padding,
-            VerticalAlignment,
-            Formula,
-            NumberFormat,
-            Value,
-            WrapText,
-            Note,
-            link);
+    public TableCell WithHyperlink(CellHyperlink? link)
+    {
+        TableCell copy = Copy();
+        copy._hyperlink = link;
+        return copy;
+    }
 
     /// <summary>The document paragraph this cell's text starts at.</summary>
-    public int ParagraphIndex { get; } = Math.Max(0, paragraphIndex);
+    public int ParagraphIndex { get; private set; } = Math.Max(0, paragraphIndex);
 
     /// <summary>How many paragraphs the cell holds; zero for a cell with no content of its own.</summary>
-    public int ParagraphCount { get; } = Math.Max(0, paragraphCount);
+    public int ParagraphCount { get; private set; } = Math.Max(0, paragraphCount);
 
     /// <summary>One past the last paragraph the cell holds.</summary>
     public int ParagraphEnd => ParagraphIndex + ParagraphCount;
 
     /// <summary>The grid column the cell starts in.</summary>
-    public int ColumnIndex { get; } = Math.Max(0, columnIndex);
+    public int ColumnIndex { get; private set; } = Math.Max(0, columnIndex);
 
     /// <summary>How many grid columns the cell covers.</summary>
-    public int ColumnSpan { get; } = Math.Max(1, columnSpan);
+    public int ColumnSpan { get; private set; } = Math.Max(1, columnSpan);
 
     /// <summary>How many rows the cell covers, counting its own.</summary>
-    public int RowSpan { get; } = Math.Max(1, rowSpan);
+    public int RowSpan { get; private set; } = Math.Max(1, rowSpan);
 
     /// <summary>The cell's background, or <see cref="BColor.Empty"/> for none.</summary>
     public BColor Shading { get; } = shading;
 
-    public CellBorders Borders { get; } = borders;
+    public CellBorders Borders { get; private set; } = borders;
 
     /// <summary>Explicit cell insets; null uses the table's horizontal padding and no vertical inset.</summary>
-    public TableCellPadding? Padding { get; } = padding;
+    public TableCellPadding? Padding { get; private set; } = padding;
     public CellVerticalAlignment VerticalAlignment { get; } = verticalAlignment;
 
     public TableCellPadding PaddingFor(DocumentTable table) =>
@@ -1762,73 +1574,43 @@ public sealed class TableCell(
     /// the row has the right number of columns, whose box the cell above covers.
     /// It is drawn by no one and holds, by the format's own rule, no text.
     /// </summary>
-    public bool IsRowSpanContinuation { get; } = isRowSpanContinuation;
+    public bool IsRowSpanContinuation { get; private set; } = isRowSpanContinuation;
 
     /// <summary>The tables nested directly in this cell, in the order they start.</summary>
-    public IReadOnlyList<DocumentTable> Tables { get; } = tables is null || tables.Count == 0 ? [] : [.. tables];
+    public IReadOnlyList<DocumentTable> Tables { get; private set; } = tables is null || tables.Count == 0 ? [] : [.. tables];
 
     /// <summary>Optional spreadsheet or table formula (e.g. "=SUM(ABOVE)" or "=A1+B1").</summary>
-    public string? Formula { get; } = formula;
+    public string? Formula { get; private set; } = formula;
 
     /// <summary>Optional cell number or date format string (e.g. "$#,##0.00" or "yyyy-mm-dd").</summary>
-    public string? NumberFormat { get; } = numberFormat;
+    public string? NumberFormat { get; private set; } = numberFormat;
 
     /// <summary>Optional strongly-typed cell value (number, text, boolean, error, or empty).</summary>
-    public CellValue? Value { get; } = value;
+    public CellValue? Value { get; private set; } = value;
 
     /// <summary>Returns a copy of this cell with the specified formula.</summary>
-    public TableCell WithFormula(string? newFormula) =>
-        new TableCell(
-            ParagraphIndex,
-            ParagraphCount,
-            ColumnIndex,
-            ColumnSpan,
-            RowSpan,
-            Shading,
-            Borders,
-            IsRowSpanContinuation,
-            Tables,
-            Padding,
-            VerticalAlignment,
-            newFormula,
-            NumberFormat,
-            Value, WrapText, Note, Hyperlink);
+    public TableCell WithFormula(string? newFormula)
+    {
+        TableCell copy = Copy();
+        copy.Formula = newFormula;
+        return copy;
+    }
 
     /// <summary>Returns a copy of this cell with the specified number format string.</summary>
-    public TableCell WithNumberFormat(string? newFormat) =>
-        new TableCell(
-            ParagraphIndex,
-            ParagraphCount,
-            ColumnIndex,
-            ColumnSpan,
-            RowSpan,
-            Shading,
-            Borders,
-            IsRowSpanContinuation,
-            Tables,
-            Padding,
-            VerticalAlignment,
-            Formula,
-            newFormat,
-            Value, WrapText, Note, Hyperlink);
+    public TableCell WithNumberFormat(string? newFormat)
+    {
+        TableCell copy = Copy();
+        copy.NumberFormat = newFormat;
+        return copy;
+    }
 
     /// <summary>Returns a copy of this cell with the specified strongly-typed cell value.</summary>
-    public TableCell WithValue(CellValue? newValue) =>
-        new TableCell(
-            ParagraphIndex,
-            ParagraphCount,
-            ColumnIndex,
-            ColumnSpan,
-            RowSpan,
-            Shading,
-            Borders,
-            IsRowSpanContinuation,
-            Tables,
-            Padding,
-            VerticalAlignment,
-            Formula,
-            NumberFormat,
-            newValue, WrapText, Note, Hyperlink);
+    public TableCell WithValue(CellValue? newValue)
+    {
+        TableCell copy = Copy();
+        copy.Value = newValue;
+        return copy;
+    }
 
     internal TableCell Shifted(int at, int removed, int inserted, RangeAffinity affinity = RangeAffinity.Default)
     {
@@ -1845,21 +1627,7 @@ public sealed class TableCell(
             }
         }
 
-        return new TableCell(
-            index,
-            count,
-            ColumnIndex,
-            ColumnSpan,
-            RowSpan,
-            Shading,
-            Borders,
-            IsRowSpanContinuation,
-            tables,
-            Padding,
-            VerticalAlignment,
-            Formula,
-            NumberFormat,
-            Value, WrapText, Note, Hyperlink);
+        return Copy(paragraphIndex: index, paragraphCount: count, tables: tables);
     }
 
     internal TableCell ShiftedBy(int paragraphOffset)
@@ -1875,21 +1643,7 @@ public sealed class TableCell(
                 tables.Add(table.ShiftedBy(paragraphOffset));
         }
 
-        return new TableCell(
-            ParagraphIndex + paragraphOffset,
-            ParagraphCount,
-            ColumnIndex,
-            ColumnSpan,
-            RowSpan,
-            Shading,
-            Borders,
-            IsRowSpanContinuation,
-            tables,
-            Padding,
-            VerticalAlignment,
-            Formula,
-            NumberFormat,
-            Value, WrapText, Note, Hyperlink);
+        return Copy(paragraphIndex: ParagraphIndex + paragraphOffset, tables: tables);
     }
 
     internal TableCell RelocateParagraphs(int sourceStart, int sourceCount, int destinationIndex)
@@ -1907,21 +1661,7 @@ public sealed class TableCell(
             }
         }
 
-        return new TableCell(
-            index,
-            count,
-            ColumnIndex,
-            ColumnSpan,
-            RowSpan,
-            Shading,
-            Borders,
-            IsRowSpanContinuation,
-            tables,
-            Padding,
-            VerticalAlignment,
-            Formula,
-            NumberFormat,
-            Value, WrapText, Note, Hyperlink);
+        return Copy(paragraphIndex: index, paragraphCount: count, tables: tables);
     }
 }
 

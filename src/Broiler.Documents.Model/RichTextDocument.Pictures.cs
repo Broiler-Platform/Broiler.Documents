@@ -42,8 +42,11 @@ public sealed partial class RichTextDocument
             ReferenceEquals(background, PageBackground) && ReferenceEquals(numbering, NoteNumbering))
             return this;
 
-        return new RichTextDocument(paragraphs, running, bodyShapes, PageGeometry, Tables, StyleDefaults,
-            sections, background, numbering, ShowsRevisions);
+        RichTextDocument copy = Copy([.. paragraphs], bodyShapes, sections: sections);
+        copy.RunningContent = running;
+        copy.PageBackground = background;
+        copy.NoteNumbering = numbering;
+        return copy;
 
         InlineImage? MapImage(InlineImage? image)
         {

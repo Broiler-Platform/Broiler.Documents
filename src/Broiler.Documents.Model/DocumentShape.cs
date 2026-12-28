@@ -83,10 +83,10 @@ public sealed class DocumentShape(
 {
 
     /// <summary>The paragraph the shape is anchored to.</summary>
-    public int ParagraphIndex { get; } = paragraphIndex;
+    public int ParagraphIndex { get; private set; } = paragraphIndex;
 
     /// <summary>Points from the text area's left edge, or the cell's text area when OffsetXFromCell is true.</summary>
-    public double OffsetX { get; } = offsetX;
+    public double OffsetX { get; private set; } = offsetX;
 
     /// <summary>Measure OffsetX from the anchoring table cell's text area rather than the page's text area.</summary>
     public bool OffsetXFromCell { get; } = offsetXFromCell;
@@ -96,7 +96,7 @@ public sealed class DocumentShape(
     /// OffsetX. Null keeps the numeric offset; justification is not an alignment
     /// for a positioned object.
     /// </summary>
-    public TextAlignment? CellHorizontalAlignment { get; } = offsetXFromCell && anchorPage <= 0 &&
+    public TextAlignment? CellHorizontalAlignment { get; private set; } = offsetXFromCell && anchorPage <= 0 &&
         cellHorizontalAlignment is TextAlignment.Left or TextAlignment.Center or TextAlignment.Right
             ? cellHorizontalAlignment : null;
 
@@ -104,7 +104,7 @@ public sealed class DocumentShape(
     /// Points from the top of the anchoring paragraph, or of the page when
     /// <see cref="IsPageAnchored"/> or <see cref="OffsetFromPage"/>.
     /// </summary>
-    public double OffsetY { get; } = offsetY;
+    public double OffsetY { get; private set; } = offsetY;
 
     public double Width { get; } = width;
 
@@ -198,7 +198,9 @@ public sealed class DocumentShape(
     /// moves the text past it, as an edit above a shape moves the paragraphs
     /// past its anchor.
     /// </remarks>
-    public ShapeCharacterSlot? CharacterSlot { get; init; }
+    public ShapeCharacterSlot? CharacterSlot { get => _characterSlot; init => _characterSlot = value; }
+
+    private ShapeCharacterSlot? _characterSlot;
 
     /// <summary>
     /// The drawn group the shape is a member of, numbered from one in reading
@@ -376,14 +378,14 @@ public sealed class DocumentShape(
     /// number and a reader producing one would be reporting its own arithmetic.
     /// </para>
     /// </remarks>
-    public int ZOrder { get; } = Math.Max(0, zOrder);
+    public int ZOrder { get; private set; } = Math.Max(0, zOrder);
 
     /// <summary>
     /// How the body text behaves around the shape. Defaults to
     /// <see cref="ShapeWrap.None"/>: text ignores it, which is what every shape
     /// did before any of them said otherwise.
     /// </summary>
-    public ShapeWrap Wrap { get; } = wrap;
+    public ShapeWrap Wrap { get; private set; } = wrap;
 
     /// <summary>Which side the text runs down when the shape wraps.</summary>
     public WrapSide WrapSide { get; } = wrapSide;
@@ -419,7 +421,7 @@ public sealed class DocumentShape(
     /// anchor writes it.
     /// </para>
     /// </remarks>
-    public int AnchorPage { get; } = Math.Max(0, anchorPage);
+    public int AnchorPage { get; private set; } = Math.Max(0, anchorPage);
 
     /// <summary>True when the shape stands on a page by number rather than beside a paragraph.</summary>
     public bool IsPageAnchored => AnchorPage > 0;
@@ -445,7 +447,7 @@ public sealed class DocumentShape(
     /// the page, and this says nothing more for one.
     /// </para>
     /// </remarks>
-    public bool OffsetFromPage { get; } = offsetFromPage && anchorPage <= 0;
+    public bool OffsetFromPage { get; private set; } = offsetFromPage && anchorPage <= 0;
 
     /// <summary>
     /// True when <see cref="Height"/> is the least the box is, and it grows to
@@ -499,35 +501,27 @@ public sealed class DocumentShape(
         int anchorPage,
         bool offsetFromPage,
         ShapeWrap wrap,
-        int zOrder) =>
-        new(paragraphIndex, offsetX, offsetY, Width, Height, Fill, Outline, Paragraphs, Image, BehindText, wrap, WrapSide, WrapDistance, zOrder, anchorPage, offsetFromPage, GrowsToText, Tables, TextPadding, TextVerticalAlignment, TextOverflow, GrowsWidthToText, FrameName, NextFrameName, Geometry, OutlineWidth, OffsetXFromCell, CellHorizontalAlignment, Printable)
-        {
-            IsAsCharacter = IsAsCharacter,
-            IsCustomShape = IsCustomShape,
-            IsTextFrame = IsTextFrame,
-            InlineInSource = InlineInSource,
-            // The slot holds the shape in its own paragraph's line; a shape
-            // moved anywhere else is placed by its new offsets.
-            CharacterSlot = offsetX == OffsetX && offsetY == OffsetY && anchorPage == AnchorPage && offsetFromPage == OffsetFromPage
-                ? CharacterSlot : null,
-            GroupNumber = GroupNumber,
-            FitsText = FitsText,
-            ShrinksWidthToText = ShrinksWidthToText,
-            RotationRadians = RotationRadians,
-            TextFlow = TextFlow,
-            StretchesTextToBox = StretchesTextToBox,
-            TextOutline = TextOutline,
-            TextOutlineWidth = TextOutlineWidth,
-            WrapMargins = WrapMargins,
-            WrapPolygon = WrapPolygon,
-            OutlinePaths = OutlinePaths,
-            MinimumWrapRoom = MinimumWrapRoom,
-            BoundedByPage = BoundedByPage,
-            OffsetXFromColumn = OffsetXFromColumn,
-            KeptBelowPageTop = KeptBelowPageTop,
-            OffsetFromBandParagraph = OffsetFromBandParagraph,
-            DrawsInFront = DrawsInFront,
-        };
+        int zOrder)
+    {
+        var copy = (DocumentShape)MemberwiseClone();
+        copy.ParagraphIndex = paragraphIndex;
+        copy.OffsetX = offsetX;
+        copy.OffsetY = offsetY;
+        copy.AnchorPage = Math.Max(0, anchorPage);
+        copy.OffsetFromPage = offsetFromPage && anchorPage <= 0;
+        copy.Wrap = wrap;
+        copy.ZOrder = Math.Max(0, zOrder);
+
+        // Only a shape anchored in a cell is aligned within it.
+        if (anchorPage > 0)
+            copy.CellHorizontalAlignment = null;
+
+        // The slot holds the shape in its own paragraph's line; a shape
+        // moved anywhere else is placed by its new offsets.
+        if (offsetX != OffsetX || offsetY != OffsetY || anchorPage != AnchorPage || offsetFromPage != OffsetFromPage)
+            copy._characterSlot = null;
+        return copy;
+    }
 
     /// <summary>The shape's own text, empty when it holds none.</summary>
     public IReadOnlyList<RichTextParagraph> Paragraphs { get; private set; } = paragraphs is null || paragraphs.Count == 0

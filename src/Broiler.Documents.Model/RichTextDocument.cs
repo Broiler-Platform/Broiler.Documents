@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Globalization;
 using System.Text;
@@ -14,82 +15,85 @@ namespace Broiler.Documents.Model;
 /// </summary>
 public sealed partial class RichTextDocument
 {
-    private readonly RichTextParagraph[] _paragraphs;
+    private RichTextParagraph[] _paragraphs;
 
-    private RichTextDocument(
-        IReadOnlyList<RichTextParagraph> paragraphs,
-        RunningContent? runningContent = null,
-        IReadOnlyList<DocumentShape>? shapes = null,
-        PageGeometry? pageGeometry = null,
-        IReadOnlyList<DocumentTable>? tables = null,
-        DocumentStyleDefaults? styleDefaults = null,
-        IReadOnlyList<DocumentSection>? sections = null,
-        ShapeFill? pageBackground = null,
-        NoteNumbering? noteNumbering = null,
-        bool showsRevisions = true,
-        bool ownsParagraphs = false)
+    private RichTextDocument(IEnumerable<RichTextParagraph> paragraphs, DocumentStyleDefaults? styleDefaults = null)
     {
-        ShowsRevisions = showsRevisions;
-        RunningContent = runningContent ?? RunningContent.Empty;
-        NoteNumbering = noteNumbering ?? NoteNumbering.Default;
-        PageGeometry = pageGeometry;
-        PageBackground = pageBackground;
+        SetParagraphs([.. paragraphs]);
         StyleDefaults = styleDefaults ?? DocumentStyleDefaults.Default;
-        Shapes = shapes is null || shapes.Count == 0 ? [] : [.. shapes];
-        Tables = tables is null || tables.Count == 0 ? [] : [.. tables];
-        Sections = sections is null || sections.Count == 0 ? [] : [.. sections];
-        if (paragraphs is null || paragraphs.Count == 0)
-        {
-            _paragraphs = [RichTextParagraph.Empty];
-        }
-        else if (ownsParagraphs && paragraphs is RichTextParagraph[] owned)
-        {
-            // An edit built this array for this document and keeps no reference
-            // to it, so a second copy would only cost time on every keystroke.
-            _paragraphs = owned;
-        }
-        else
-        {
-            _paragraphs = new RichTextParagraph[paragraphs.Count];
-            for (int i = 0; i < paragraphs.Count; i++)
-                _paragraphs[i] = paragraphs[i] ?? RichTextParagraph.Empty;
-        }
+        RunningContent = RunningContent.Empty;
+        NoteNumbering = NoteNumbering.Default;
+        ShowsRevisions = true;
+        Shapes = [];
+        Tables = [];
+        Sections = [];
+    }
 
+    /// <summary>
+    /// A copy of this document with the lists given in place of its own. Everything
+    /// else comes along by itself, whatever is added to a document later.
+    /// </summary>
+    /// <param name="paragraphs">
+    /// An array made for the copy, which keeps it: another copy of it would only
+    /// cost time on every keystroke.
+    /// </param>
+    private RichTextDocument Copy(
+        RichTextParagraph[]? paragraphs = null,
+        IReadOnlyList<DocumentShape>? shapes = null,
+        IReadOnlyList<DocumentTable>? tables = null,
+        IReadOnlyList<DocumentSection>? sections = null)
+    {
+        var copy = (RichTextDocument)MemberwiseClone();
+        if (paragraphs is not null)
+            copy.SetParagraphs(paragraphs);
+        if (shapes is not null)
+            copy.Shapes = [.. shapes];
+        if (tables is not null)
+            copy.Tables = [.. tables];
+        if (sections is not null)
+            copy.Sections = [.. sections];
+        return copy;
+    }
+
+    [MemberNotNull(nameof(_paragraphs), nameof(Paragraphs))]
+    private void SetParagraphs(RichTextParagraph[] paragraphs)
+    {
+        _paragraphs = paragraphs.Length == 0 ? [RichTextParagraph.Empty] : paragraphs;
         Paragraphs = Array.AsReadOnly(_paragraphs);
     }
 
     /// <summary>A document with a single empty paragraph.</summary>
     public static RichTextDocument Empty { get; } = new([RichTextParagraph.Empty]);
 
-    public IReadOnlyList<RichTextParagraph> Paragraphs { get; }
+    public IReadOnlyList<RichTextParagraph> Paragraphs { get; private set; }
 
     /// <summary>
     /// The headers and footers that repeat on the page rather than flowing with
     /// the body. Every edit carries it through unchanged: editing the body is not
     /// a reason to lose a letterhead.
     /// </summary>
-    public RunningContent RunningContent { get; }
+    public RunningContent RunningContent { get; private set; }
 
     /// <summary>
     /// The floating shapes anchored beside the body: a letterhead's stripe, a
     /// logo box. They are not in the paragraph flow, so reading or editing the
     /// text never moves through them.
     /// </summary>
-    public IReadOnlyList<DocumentShape> Shapes { get; }
+    public IReadOnlyList<DocumentShape> Shapes { get; private set; }
 
     /// <summary>
     /// The page this document says it is written for, or null when it says
     /// nothing. A renderer that has one can place the page the author chose
     /// rather than one of its own.
     /// </summary>
-    public PageGeometry? PageGeometry { get; }
+    public PageGeometry? PageGeometry { get; private set; }
 
     /// <summary>
     /// What this document's formatting falls back to where a run states nothing.
     /// Never null: a document that named no default still has the shared one, so
     /// no consumer has to invent a size of its own.
     /// </summary>
-    public DocumentStyleDefaults StyleDefaults { get; }
+    public DocumentStyleDefaults StyleDefaults { get; private set; }
 
     /// <summary>
     /// The tables the body's paragraphs are arranged in, in the order they start.
@@ -98,14 +102,14 @@ public sealed partial class RichTextDocument
     /// not anything looks at the grid. A table inside a cell is held by that cell
     /// (<see cref="TableCell.Tables"/>) and is not listed here.
     /// </summary>
-    public IReadOnlyList<DocumentTable> Tables { get; }
+    public IReadOnlyList<DocumentTable> Tables { get; private set; }
 
     /// <summary>
     /// The stretches of the body laid out in text columns of their own, in the
     /// order they start; empty when the whole body takes the page's columns.
     /// See <see cref="DocumentSection"/>.
     /// </summary>
-    public IReadOnlyList<DocumentSection> Sections { get; }
+    public IReadOnlyList<DocumentSection> Sections { get; private set; }
 
     /// <summary>Gets a section's running content with earlier section links resolved.</summary>
     public RunningContent RunningContentFor(DocumentSection? section)
@@ -134,37 +138,49 @@ public sealed partial class RichTextDocument
     /// left as the paper is. One for the whole document, because that is what
     /// DOCX and RTF state and what the page a viewer draws behind HTML is.
     /// </summary>
-    public ShapeFill? PageBackground { get; }
+    public ShapeFill? PageBackground { get; private set; }
 
     /// <summary>
     /// How the notes this body cites are numbered. Never null: a document that
     /// states nothing numbers footnotes 1, 2, 3 and endnotes i, ii, iii.
     /// </summary>
-    public NoteNumbering NoteNumbering { get; }
+    public NoteNumbering NoteNumbering { get; private set; }
 
     /// <summary>This document's body with different running content.</summary>
-    public RichTextDocument WithRunningContent(RunningContent? runningContent) =>
-        new(_paragraphs, runningContent, Shapes, PageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+    public RichTextDocument WithRunningContent(RunningContent? runningContent)
+    {
+        RichTextDocument copy = Copy();
+        copy.RunningContent = runningContent ?? RunningContent.Empty;
+        return copy;
+    }
 
     /// <summary>This document's body with different floating shapes.</summary>
     public RichTextDocument WithShapes(IReadOnlyList<DocumentShape>? shapes) =>
-        new(_paragraphs, RunningContent, shapes, PageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        Copy(shapes: shapes ?? []);
 
     /// <summary>This document's body on a different page.</summary>
-    public RichTextDocument WithPageGeometry(PageGeometry? pageGeometry) =>
-        new(_paragraphs, RunningContent, Shapes, pageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+    public RichTextDocument WithPageGeometry(PageGeometry? pageGeometry)
+    {
+        RichTextDocument copy = Copy();
+        copy.PageGeometry = pageGeometry;
+        return copy;
+    }
 
     /// <summary>This document's body arranged in different tables.</summary>
     public RichTextDocument WithTables(IReadOnlyList<DocumentTable>? tables) =>
-        new(_paragraphs, RunningContent, Shapes, PageGeometry, tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        Copy(tables: tables ?? []);
 
     /// <summary>This document's body divided into different sections.</summary>
     public RichTextDocument WithSections(IReadOnlyList<DocumentSection>? sections) =>
-        new(_paragraphs, RunningContent, Shapes, PageGeometry, Tables, StyleDefaults, sections, PageBackground, NoteNumbering, ShowsRevisions);
+        Copy(sections: sections ?? []);
 
     /// <summary>This document's body painted on a different page background.</summary>
-    public RichTextDocument WithPageBackground(ShapeFill? pageBackground) =>
-        new(_paragraphs, RunningContent, Shapes, PageGeometry, Tables, StyleDefaults, Sections, pageBackground, NoteNumbering, ShowsRevisions);
+    public RichTextDocument WithPageBackground(ShapeFill? pageBackground)
+    {
+        RichTextDocument copy = Copy();
+        copy.PageBackground = pageBackground;
+        return copy;
+    }
 
     /// <summary>
     /// True when the document's tracked changes are shown as changes - deleted
@@ -173,22 +189,34 @@ public sealed partial class RichTextDocument
     /// says nothing about whether the document has any; see
     /// <see cref="TextRevision"/> and <see cref="RevisionDisplay"/>.
     /// </summary>
-    public bool ShowsRevisions { get; }
+    public bool ShowsRevisions { get; private set; }
 
     /// <summary>This document's body with its tracked changes shown or hidden.</summary>
-    public RichTextDocument WithShowsRevisions(bool showsRevisions) =>
-        new(_paragraphs, RunningContent, Shapes, PageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, showsRevisions);
+    public RichTextDocument WithShowsRevisions(bool showsRevisions)
+    {
+        RichTextDocument copy = Copy();
+        copy.ShowsRevisions = showsRevisions;
+        return copy;
+    }
 
     /// <summary>This document's body with its notes numbered differently.</summary>
-    public RichTextDocument WithNoteNumbering(NoteNumbering? noteNumbering) =>
-        new(_paragraphs, RunningContent, Shapes, PageGeometry, Tables, StyleDefaults, Sections, PageBackground, noteNumbering, ShowsRevisions);
+    public RichTextDocument WithNoteNumbering(NoteNumbering? noteNumbering)
+    {
+        RichTextDocument copy = Copy();
+        copy.NoteNumbering = noteNumbering ?? NoteNumbering.Default;
+        return copy;
+    }
 
     /// <summary>The notes the body cites, in the order it cites them.</summary>
     public IReadOnlyList<DocumentNote> Notes => DocumentNote.CitedIn(_paragraphs);
 
     /// <summary>This document's body with different formatting fallbacks.</summary>
-    public RichTextDocument WithStyleDefaults(DocumentStyleDefaults? styleDefaults) =>
-        new(_paragraphs, RunningContent, Shapes, PageGeometry, Tables, styleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+    public RichTextDocument WithStyleDefaults(DocumentStyleDefaults? styleDefaults)
+    {
+        RichTextDocument copy = Copy();
+        copy.StyleDefaults = styleDefaults ?? DocumentStyleDefaults.Default;
+        return copy;
+    }
 
     /// <summary>
     /// The body table starting at <paramref name="paragraphIndex"/>, or null when
@@ -337,9 +365,13 @@ public sealed partial class RichTextDocument
             next = section.ParagraphEnd;
         }
 
-        return page == PageGeometry && ReferenceEquals(running, RunningContent) && Sections.SequenceEqual(sections)
-            ? this
-            : new RichTextDocument(_paragraphs, running, Shapes, page, Tables, StyleDefaults, sections, PageBackground, NoteNumbering, ShowsRevisions);
+        if (page == PageGeometry && ReferenceEquals(running, RunningContent) && Sections.SequenceEqual(sections))
+            return this;
+
+        RichTextDocument copy = Copy(sections: sections);
+        copy.PageGeometry = page;
+        copy.RunningContent = running;
+        return copy;
     }
 
     public RichTextPosition ParagraphEnd(RichTextPosition position)
@@ -457,7 +489,7 @@ public sealed partial class RichTextDocument
             paragraphs.Add(_paragraphs[i].ApplyInlineStyle(startOffset, endOffset - startOffset, delta));
         }
 
-        return new RichTextDocument(paragraphs, RunningContent, Shapes, PageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        return Copy(paragraphs: [.. paragraphs]);
     }
 
     public RichTextDocument ApplyParagraphStyle(RichTextRange range, ParagraphStyleDelta delta)
@@ -514,7 +546,9 @@ public sealed partial class RichTextDocument
             paragraphs.Add(paragraph);
         }
 
-        return new RichTextDocument(paragraphs, RunningContent, Shapes, PageGeometry, Tables, defaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        RichTextDocument copy = Copy(paragraphs: [.. paragraphs]);
+        copy.StyleDefaults = defaults;
+        return copy;
     }
 
     public NamedParagraphStyle? FindNamedStyle(string name) =>
@@ -652,8 +686,7 @@ public sealed partial class RichTextDocument
     internal RichTextDocument MapBodyParagraphs(Func<RichTextParagraph, RichTextParagraph> map)
     {
         var paragraphs = MapItems(Paragraphs, map);
-        return ReferenceEquals(paragraphs, Paragraphs) ? this : new RichTextDocument(paragraphs, RunningContent, Shapes,
-            PageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        return ReferenceEquals(paragraphs, Paragraphs) ? this : Copy(paragraphs: [.. paragraphs]);
     }
 
     /// <summary>
@@ -676,7 +709,7 @@ public sealed partial class RichTextDocument
         var paragraphs = new RichTextParagraph[_paragraphs.Length];
         Array.Copy(_paragraphs, paragraphs, _paragraphs.Length);
         paragraphs[index] = paragraph;
-        return new RichTextDocument(paragraphs, RunningContent, Shapes, PageGeometry, Tables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions, ownsParagraphs: true);
+        return Copy(paragraphs: paragraphs);
     }
 
     /// <summary>
@@ -693,18 +726,11 @@ public sealed partial class RichTextDocument
         insert.CopyTo(paragraphs, index);
         Array.Copy(_paragraphs, index + removeCount, paragraphs, index + insert.Count, _paragraphs.Length - index - removeCount);
 
-        return new RichTextDocument(
-            paragraphs,
-            RunningContent,
-            ShiftShapes(index, removeCount, insert.Count, paragraphs.Length),
-            PageGeometry,
-            ShiftTables(index, removeCount, insert.Count),
-            StyleDefaults,
-            ShiftSections(index, removeCount, insert.Count),
-            PageBackground,
-            NoteNumbering,
-            ShowsRevisions,
-            ownsParagraphs: true);
+        return Copy(
+            paragraphs: paragraphs,
+            shapes: ShiftShapes(index, removeCount, insert.Count, paragraphs.Length),
+            tables: ShiftTables(index, removeCount, insert.Count),
+            sections: ShiftSections(index, removeCount, insert.Count));
     }
 
     /// <summary>Keep floating objects attached to their surviving paragraph when the body changes length.</summary>
@@ -904,7 +930,7 @@ public sealed partial class RichTextDocument
             shapes.Add(anchor == shape.ParagraphIndex ? shape : shape.WithParagraphIndex(anchor));
         }
 
-        return new RichTextDocument(newParas, RunningContent, shapes, PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return Copy(paragraphs: [.. newParas], shapes: shapes, tables: newTables, sections: newSections);
     }
 
     /// <summary>
@@ -974,8 +1000,11 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return new RichTextDocument(newParas, RunningContent, ShiftShapes(insertAt, 0, totalInserted, newParas.Count),
-            PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return Copy(
+            paragraphs: [.. newParas],
+            shapes: ShiftShapes(insertAt, 0, totalInserted, newParas.Count),
+            tables: newTables,
+            sections: newSections);
     }
 
     /// <summary>
@@ -1065,9 +1094,11 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return new RichTextDocument(paragraphs, RunningContent, RemapTableShapes(table, destinations, paragraphs.Count),
-            PageGeometry, tables, StyleDefaults,
-            sections, PageBackground, NoteNumbering, ShowsRevisions);
+        return Copy(
+            paragraphs: [.. paragraphs],
+            shapes: RemapTableShapes(table, destinations, paragraphs.Count),
+            tables: tables,
+            sections: sections);
     }
 
     /// <summary>
@@ -1172,7 +1203,11 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return new RichTextDocument(newParas, RunningContent, RemapTableShapes(table, destinations, newParas.Count), PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return Copy(
+            paragraphs: [.. newParas],
+            shapes: RemapTableShapes(table, destinations, newParas.Count),
+            tables: newTables,
+            sections: newSections);
     }
 
     /// <summary>
@@ -1272,7 +1307,11 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return new RichTextDocument(newParas, RunningContent, RemapTableShapes(table, destinations, newParas.Count), PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return Copy(
+            paragraphs: [.. newParas],
+            shapes: RemapTableShapes(table, destinations, newParas.Count),
+            tables: newTables,
+            sections: newSections);
     }
 
     /// <summary>
@@ -1327,7 +1366,7 @@ public sealed partial class RichTextDocument
         var newTables = new List<DocumentTable>(Tables);
         newTables[tableIndex] = updatedTable;
 
-        return new RichTextDocument(paragraphs, RunningContent, shapes, PageGeometry, newTables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        return Copy(paragraphs: paragraphs, shapes: shapes, tables: newTables);
     }
 
     /// <summary>
@@ -1348,7 +1387,7 @@ public sealed partial class RichTextDocument
         {
             var updatedTablesOnly = new List<DocumentTable>(Tables);
             updatedTablesOnly[tableIndex] = updatedTable;
-            return new RichTextDocument(_paragraphs, RunningContent, Shapes, PageGeometry, updatedTablesOnly, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+            return Copy(tables: updatedTablesOnly);
         }
 
         int[]? destinations = TableShapeDestinations(table);
@@ -1407,7 +1446,11 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return new RichTextDocument(newParas, RunningContent, RemapTableShapes(table, destinations, newParas.Count), PageGeometry, newTables, StyleDefaults, newSections, PageBackground, NoteNumbering, ShowsRevisions);
+        return Copy(
+            paragraphs: [.. newParas],
+            shapes: RemapTableShapes(table, destinations, newParas.Count),
+            tables: newTables,
+            sections: newSections);
     }
 
     /// <summary>
@@ -1493,8 +1536,7 @@ public sealed partial class RichTextDocument
         else
             newTables.Add(updatedTable);
 
-        var finalDoc = new RichTextDocument(paragraphs ?? _paragraphs, RunningContent, Shapes, PageGeometry,
-            newTables, StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        var finalDoc = Copy(paragraphs: paragraphs, tables: newTables);
 
         return (finalDoc, result);
     }
@@ -1552,8 +1594,7 @@ public sealed partial class RichTextDocument
             }
         }
 
-        return paragraphs is null ? this : new RichTextDocument(paragraphs, RunningContent, Shapes, PageGeometry, Tables,
-            StyleDefaults, Sections, PageBackground, NoteNumbering, ShowsRevisions);
+        return paragraphs is null ? this : Copy(paragraphs: paragraphs);
     }
 
     /// <summary>
