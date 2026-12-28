@@ -294,7 +294,8 @@ public sealed partial class DocumentLayout
         return count;
     }
 
-    private IReadOnlyList<RichTextParagraph> WithPageFields(IReadOnlyList<RichTextParagraph> paragraphs, int pageNumber, int page)
+    private IReadOnlyList<RichTextParagraph> WithPageFields(IReadOnlyList<RichTextParagraph> paragraphs, int pageNumber, int page,
+        ListNumberFormat? pageNumberFormat)
     {
         List<RichTextParagraph>? filled = null;
         for (int i = 0; i < paragraphs.Count; i++)
@@ -317,7 +318,7 @@ public sealed partial class DocumentLayout
                     : run.Style.PageField is PageField field && field.Kind == PageFieldKind.PageNumber && field.Adjust != 0 &&
                         (page + field.Adjust < 1 || (_pageCount is int count && page + field.Adjust > count))
                         ? ""
-                        : run.Style.PageField is PageField { FollowsPageFormat: true } follows && _pageNumberFormat is ListNumberFormat format
+                        : run.Style.PageField is PageField { FollowsPageFormat: true } follows && pageNumberFormat is ListNumberFormat format
                             ? (follows with { Format = format }).Text(pageNumber, _pageCount)
                             : run.Style.PageField?.Text(pageNumber, _pageCount);
                 if (text is not null && text != paragraph.Text.Substring(start, run.Length))
