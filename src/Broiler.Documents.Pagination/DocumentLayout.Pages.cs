@@ -20,7 +20,6 @@ public sealed partial class DocumentLayout
         PageSelection selection = SelectionFor(number);
         NotePageStart(number, lines);
 
-
         // The frame the page's text was laid out in. A page made after the text
         // ran out, to stand a page-anchored shape on, has none of its own and
         // takes the last page's margins with its own header and footer.
@@ -30,57 +29,11 @@ public sealed partial class DocumentLayout
                 number, setup, setup.MarginTopPoints, setup.MarginBottomPoints,
                 _headerDistance, _footerDistance, setup.ContentLeftPoints, setup.ContentWidthPoints, _fixedBands, _bandSpacing);
 
-        int pageNumber = _numbering.Number + number - _numbering.Page;
-        var runningBorders = new List<LayoutCell>();
-        var headerLines = RunningLines(
-            WithPageFields(_running.EffectiveHeader(selection), pageNumber, number),
-            setup,
-            frame,
-            runningBorders,
-            top: 0,
-            band: frame.TextTop,
-            topDistance: frame.HeaderDistance,
-            tables: _running.EffectiveHeaderTables(selection),
-            shapes: _running.EffectiveHeaderShapes(selection));
-        var footerLines = RunningLines(
-            WithPageFields(_running.EffectiveFooter(selection), pageNumber, number),
-            setup,
-            frame,
-            runningBorders,
-            top: frame.TextBottom,
-            band: setup.HeightPoints - frame.TextBottom,
-            bottomDistance: frame.FooterDistance,
-            tables: _running.EffectiveFooterTables(selection),
-            shapes: _running.EffectiveFooterShapes(selection));
-
         NumberLines(inlineLines ?? lines);
 
-        var all = new List<LayoutLine>(lines);
-        all.AddRange(headerLines);
-        all.AddRange(footerLines);
-
-        var allInline = inlineLines is not null ? new List<LayoutLine>(inlineLines) : new List<LayoutLine>(lines);
-        allInline.AddRange(headerLines);
-        allInline.AddRange(footerLines);
-
-        // One list and one ordering across the body and the running bands, because
-        // that is how the formats state it: a letterhead's stripe is anchored in
-        // the header and the box over it in the body, and their z-orders are the
-        // only thing saying which the reader sees. Appending the bands after the
-        // body - which is what this did - painted the header's stripe last and
-        // over anything the body put on top of it.
-        //
-        // OrderBy rather than Sort, because it is stable: shapes that state no
-        // order all sit at zero and keep the order they were read in, which is the
-        // answer this gave before z-order was modelled.
-        List<LayoutShape> shapes = PlaceShapes(setup, number, lines);
+        List<LayoutShape> bodyShapes = PlaceShapes(setup, number, lines);
         if (sectionPaint is not null)
-            shapes.AddRange(sectionPaint);
-        shapes.AddRange(PlaceRunningShapes(_running.EffectiveHeaderShapes(selection), setup,
-            headerLines, _running.EffectiveHeader(selection)));
-        shapes.AddRange(PlaceRunningShapes(_running.EffectiveFooterShapes(selection), setup,
-            footerLines, _running.EffectiveFooter(selection)));
-        shapes = [.. shapes.OrderBy(shape => shape.ZOrder)];
+            bodyShapes.AddRange(sectionPaint);
 
         List<LayoutCell> grid = setup.Continuous ? [] : GridLines(frame);
         if (grid.Count > 0)
@@ -89,26 +42,123 @@ public sealed partial class DocumentLayout
             if (inlineCells is not null)
                 inlineCells = [.. grid, .. inlineCells];
         }
-        List<LayoutCell> allCells = runningBorders.Count == 0 ? cells : [.. cells, .. runningBorders];
-        IReadOnlyList<LayoutCell> allInlineCells = inlineCells is null ? allCells :
-            runningBorders.Count == 0 ? inlineCells : [.. inlineCells, .. runningBorders];
-        return new LayoutPage(number, setup.WidthPoints, setup.HeightPoints, all, shapes, allCells, _background,
-            _background?.ContentOnly == true ? new BRect(setup.ContentLeftPoints, setup.ContentTopPoints,
-                setup.ContentWidthPoints, setup.ContentHeightPoints) : null,
-            floatingTables: floatingTables,
-            inlineLines: allInline,
-            inlineCells: allInlineCells)
+
+        // What the header and footer are set with is the page's, whichever page
+        // the layout has come to by the time they are.
+        RunningContent running = _running;
+        int pageNumber = _numbering.Number + number - _numbering.Page;
+        ListNumberFormat? pageNumberFormat = _pageNumberFormat;
+        ShapeFill? background = _background;
+        bool verticalWriting = _verticalWriting;
+        PageGeometry? geometry = _currentPageGeometry;
+
+        // A page without a header or footer has nothing to wait for.
+        if (_openPages is null || running.IsEmpty)
+            return Finish();
+
+        _openPages.Add(new OpenPage(number, _notes.Count, Finish));
+        return new LayoutPage(number, setup.WidthPoints, setup.HeightPoints, lines, inlineLines: inlineLines);
+
+        LayoutPage Finish()
         {
-            VerticalWriting = _verticalWriting,
-            HeaderLines = headerLines,
-            FooterLines = footerLines,
-            RunningContentSource = _running,
-            HeaderSelection = ReferenceEquals(_running.EffectiveHeader(selection), _running.Header(selection)) ? selection : PageSelection.Default,
-            FooterSelection = ReferenceEquals(_running.EffectiveFooter(selection), _running.Footer(selection)) ? selection : PageSelection.Default,
-            PageBorders = setup.Continuous ? default : _currentPageGeometry?.Borders ?? default,
-            PageBorderInsets = _currentPageGeometry?.BorderInsets ?? default,
-            ColumnSeparators = columnSeparators ?? [],
-        };
+            var runningBorders = new List<LayoutCell>();
+            var headerLines = RunningLines(
+                WithPageFields(running.EffectiveHeader(selection), pageNumber, number, pageNumberFormat),
+                setup,
+                frame,
+                runningBorders,
+                top: 0,
+                band: frame.TextTop,
+                topDistance: frame.HeaderDistance,
+                tables: running.EffectiveHeaderTables(selection),
+                shapes: running.EffectiveHeaderShapes(selection));
+            var footerLines = RunningLines(
+                WithPageFields(running.EffectiveFooter(selection), pageNumber, number, pageNumberFormat),
+                setup,
+                frame,
+                runningBorders,
+                top: frame.TextBottom,
+                band: setup.HeightPoints - frame.TextBottom,
+                bottomDistance: frame.FooterDistance,
+                tables: running.EffectiveFooterTables(selection),
+                shapes: running.EffectiveFooterShapes(selection));
+
+            var all = new List<LayoutLine>(lines);
+            all.AddRange(headerLines);
+            all.AddRange(footerLines);
+
+            var allInline = new List<LayoutLine>(inlineLines ?? lines);
+            allInline.AddRange(headerLines);
+            allInline.AddRange(footerLines);
+
+            // One list and one ordering across the body and the running bands, because
+            // that is how the formats state it: a letterhead's stripe is anchored in
+            // the header and the box over it in the body, and their z-orders are the
+            // only thing saying which the reader sees. Appending the bands after the
+            // body - which is what this did - painted the header's stripe last and
+            // over anything the body put on top of it.
+            //
+            // OrderBy rather than Sort, because it is stable: shapes that state no
+            // order all sit at zero and keep the order they were read in, which is the
+            // answer this gave before z-order was modelled.
+            List<LayoutShape> shapes =
+            [
+                .. bodyShapes
+                    .Concat(PlaceRunningShapes(running.EffectiveHeaderShapes(selection), setup,
+                        headerLines, running.EffectiveHeader(selection)))
+                    .Concat(PlaceRunningShapes(running.EffectiveFooterShapes(selection), setup,
+                        footerLines, running.EffectiveFooter(selection)))
+                    .OrderBy(shape => shape.ZOrder),
+            ];
+
+            List<LayoutCell> allCells = runningBorders.Count == 0 ? cells : [.. cells, .. runningBorders];
+            IReadOnlyList<LayoutCell> allInlineCells = inlineCells is null ? allCells :
+                runningBorders.Count == 0 ? inlineCells : [.. inlineCells, .. runningBorders];
+            return new LayoutPage(number, setup.WidthPoints, setup.HeightPoints, all, shapes, allCells, background,
+                background?.ContentOnly == true ? new BRect(setup.ContentLeftPoints, setup.ContentTopPoints,
+                    setup.ContentWidthPoints, setup.ContentHeightPoints) : null,
+                floatingTables: floatingTables,
+                inlineLines: allInline,
+                inlineCells: allInlineCells)
+            {
+                VerticalWriting = verticalWriting,
+                HeaderLines = headerLines,
+                FooterLines = footerLines,
+                RunningContentSource = running,
+                HeaderSelection = ReferenceEquals(running.EffectiveHeader(selection), running.Header(selection)) ? selection : PageSelection.Default,
+                FooterSelection = ReferenceEquals(running.EffectiveFooter(selection), running.Footer(selection)) ? selection : PageSelection.Default,
+                PageBorders = setup.Continuous ? default : geometry?.Borders ?? default,
+                PageBorderInsets = geometry?.BorderInsets ?? default,
+                ColumnSeparators = columnSeparators ?? [],
+            };
+        }
+    }
+
+    /// <summary>A page whose header and footer wait for what only the finished document knows.</summary>
+    /// <param name="Number">The page's place in the document, from one.</param>
+    /// <param name="NoteIndex">Where among the layout's notes any about its header and footer belong.</param>
+    /// <param name="Finish">Sets the header and footer and gives the finished page.</param>
+    private sealed record OpenPage(int Number, int NoteIndex, Func<LayoutPage> Finish);
+
+    /// <summary>The pages left open while the document is laid out, or null to finish each as it is made.</summary>
+    private List<OpenPage>? _openPages;
+
+    /// <summary>Sets the headers and footers of the pages left open, now that all pages are known.</summary>
+    private LayoutResult FinishPages(LayoutResult result, List<OpenPage> openPages)
+    {
+        LayoutPage[] pages = [.. result.Pages];
+        var notes = new List<string>(result.Notes);
+        int added = 0;
+        foreach (OpenPage open in openPages)
+        {
+            _cancellationToken.ThrowIfCancellationRequested();
+            _notes.Clear();
+            pages[open.Number - 1] = open.Finish();
+            notes.InsertRange(open.NoteIndex + added, _notes);
+            added += _notes.Count;
+        }
+
+        return new LayoutResult(pages, result.Setup, result.Settings, notes, result.Truncated);
     }
 
     /// <summary>Thickness of a printed text grid's lines: a hairline, one pixel at 96 dpi.</summary>

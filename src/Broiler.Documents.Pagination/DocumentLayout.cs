@@ -45,7 +45,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
 
     // How pages are numbered: the page that last restarted the count and the
     // number it took, the sections that have restarted it, and the document's
-    // page count once a first pass has found it, for a page-count field.
+    // page count once all pages are laid out, for a page-count field.
     private (int Page, int Number) _numbering = (1, 1);
 
     /// <summary>How the page being laid out writes its number: its section's format.</summary>
@@ -54,9 +54,9 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
     private Dictionary<DocumentSection, int>? _sectionPageCounts;
     private int? _pageCount;
 
-    // Where each page's body text starts, as the pass laying it out found it,
-    // and as a first pass found it, for a header that shows text found on its
-    // page; with the paragraphs those positions are in.
+    // Where each page's body text starts, as found while laying it out, and once
+    // all pages are, for a header that shows text found on its page; with the
+    // paragraphs those positions are in.
     private readonly List<(int Paragraph, int Offset)?> _pageStartsFound = [];
     private IReadOnlyList<(int Paragraph, int Offset)?>? _pageStarts;
     private IReadOnlyList<RichTextParagraph> _bodyParagraphs = [];
@@ -201,11 +201,13 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
     /// <summary>Lays the document out onto pages of the given size.</summary>
     /// <remarks>
     /// A header or footer that shows the page count, or text found on its page
-    /// (<see cref="StyleReferenceField"/>), is drawn from a second pass, which
-    /// knows the count and where each page's text starts from the first. Both
-    /// passes size the bands from the text the document saved for those
-    /// fields, so the body is laid out the same both times. Only such a
-    /// document pays for it.
+    /// (<see cref="StyleReferenceField"/>), needs the count and where each page's
+    /// text starts, which only the finished pages tell. The bands are sized from
+    /// the text the document saved for those fields, so the body does not depend
+    /// on them: they are set once it is laid out. Where the body itself uses what
+    /// only the finished pages tell, or a band leaves behind measurements that
+    /// later pages use (<see cref="BandsCanWait"/>), the document is laid out a
+    /// second time instead.
     /// </remarks>
     public LayoutResult Layout(RichTextDocument document, DocumentPageBox setup)
     {
@@ -216,8 +218,20 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
         _sectionPageCounts = null;
         _pageCount = null;
         _pageStarts = null;
-        LayoutResult result = LayoutOnce(document, setup);
-        if (!setup.Continuous && NeedsSecondPass(document))
+        bool needsAllPages = !setup.Continuous && BandsNeedAllPages(document);
+        List<OpenPage>? openPages = needsAllPages && BandsCanWait(document) ? [] : null;
+        LayoutResult result;
+        try
+        {
+            _openPages = openPages;
+            result = LayoutOnce(document, setup);
+        }
+        finally
+        {
+            _openPages = null;
+        }
+
+        if (needsAllPages)
         {
             _pageCount = result.Pages.Count;
             _pageStarts = [.. _pageStartsFound];
@@ -234,7 +248,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                 foreach (DocumentSection section in represented)
                     _sectionPageCounts[section] = _sectionPageCounts.GetValueOrDefault(section) + 1;
             }
-            result = LayoutOnce(document, setup);
+            result = openPages is null ? LayoutOnce(document, setup) : FinishPages(result, openPages);
         }
 
         // A sheet's cells were laid out in the order its pages print them; the
@@ -256,24 +270,61 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
 
     /// <summary>
     /// True when a header or footer of <paramref name="document"/> needs what
-    /// only a first pass finds: the page count, to show it or to know whether
+    /// only the finished pages tell: the page count, to show it or to know whether
     /// the page an adjusted page number points at is there, or where each
     /// page's text starts, to show text found on the page.
     /// </summary>
-    private static bool NeedsSecondPass(RichTextDocument document)
+    private static bool BandsNeedAllPages(RichTextDocument document)
     {
         static bool Shows(RunningContent running) =>
-            Enum.GetValues<PageSelection>().Any(selection =>
-                running.Header(selection).Concat(running.Footer(selection))
-                    .Any(paragraph => paragraph.Runs.Any(run =>
-                        run.Style.StyleReference is not null ||
-                        (run.Style.PageField is PageField field && (field.Kind != PageFieldKind.PageNumber || field.Adjust != 0)))));
+            Bands(running).Any(band => band.Any(paragraph => paragraph.Runs.Any(run => NeedsAllPages(run.Style))));
 
         return Shows(document.RunningContent) ||
             document.Sections.Any(section =>
                 (section.RunningContent is RunningContent running && Shows(running)) ||
                 (section.PageStyles?.Styles.Any(style => Shows(style.RunningContent)) ?? false));
     }
+
+    /// <summary>
+    /// True when the headers and footers can be set after the body is laid out:
+    /// nothing in the body needs what only the finished pages tell, and no band
+    /// holds what the layout measures once and reads again on later pages - a
+    /// shape with text, one that fits it or stands in a line, or a note's citation.
+    /// </summary>
+    private static bool BandsCanWait(RichTextDocument document)
+    {
+        // A body paragraph's fields are filled in where it shows a page number.
+        foreach (RichTextParagraph paragraph in document.Paragraphs)
+        {
+            if (paragraph.Runs.Any(run => run.Style.PageField is { Kind: PageFieldKind.PageNumber }) &&
+                paragraph.Runs.Any(run => NeedsAllPages(run.Style)))
+                return false;
+        }
+
+        static bool IsPlain(DocumentShape shape) =>
+            !shape.HasText && shape.Tables.Count == 0 && !shape.IsAsCharacter && shape.CharacterSlot is null &&
+            !shape.GrowsToText && !shape.GrowsWidthToText && !shape.FitsText && !shape.ShrinksWidthToText;
+
+        static bool CanWait(RunningContent running) =>
+            Enum.GetValues<PageSelection>().All(selection =>
+                running.HeaderShapes(selection).All(IsPlain) && running.FooterShapes(selection).All(IsPlain)) &&
+            !Bands(running).Any(band => band.Any(paragraph => paragraph.Runs.Any(run => run.Style.Note is not null)));
+
+        return CanWait(document.RunningContent) &&
+            (document.NoteNumbering.EndnoteRunningContent is not RunningContent endnotes || CanWait(endnotes)) &&
+            document.Sections.All(section =>
+                (section.RunningContent is not RunningContent running || CanWait(running)) &&
+                (section.PageStyles?.Styles.All(style => CanWait(style.RunningContent)) ?? true));
+    }
+
+    /// <summary>True for a field whose text depends on pages after the one it is on.</summary>
+    private static bool NeedsAllPages(InlineStyle style) =>
+        style.StyleReference is not null ||
+        (style.PageField is PageField field && (field.Kind != PageFieldKind.PageNumber || field.Adjust != 0));
+
+    private static IEnumerable<IReadOnlyList<RichTextParagraph>> Bands(RunningContent running) =>
+        Enum.GetValues<PageSelection>().SelectMany(selection =>
+            new[] { running.Header(selection), running.Footer(selection) });
 
     private LayoutResult LayoutOnce(RichTextDocument document, DocumentPageBox setup)
     {

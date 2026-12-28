@@ -31,7 +31,8 @@ public sealed partial class DocumentLayout
                     return fieldSource;
 
                 int page = _pages.Count + 1;
-                return _layout.WithPageFields([fieldSource], _layout._numbering.Number + page - _layout._numbering.Page, page)[0];
+                return _layout.WithPageFields([fieldSource], _layout._numbering.Number + page - _layout._numbering.Page, page,
+                    _layout._pageNumberFormat)[0];
             }
 
             BreakBefore(style, section, anchoredShapes, sectionBreaksPage, softPageBreak);

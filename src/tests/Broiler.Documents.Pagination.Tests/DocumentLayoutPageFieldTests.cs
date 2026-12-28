@@ -1,3 +1,5 @@
+using Broiler.Graphics.Text;
+
 namespace Broiler.Documents.Pagination.Tests;
 
 /// <summary>
@@ -121,6 +123,68 @@ public sealed class DocumentLayoutPageFieldTests
         Assert.Equal("- I -", headers[0]);
         Assert.Equal("- 1 -", headers[restart - 1]);
         Assert.Equal("- 2 -", headers[restart]);
+    }
+
+    [Theory]
+    [InlineData(PageFieldKind.PageCount)]
+    [InlineData(PageFieldKind.SectionPageCount)]
+    public void A_Header_That_Shows_The_Page_Count_Does_Not_Lay_The_Body_Out_Again(PageFieldKind kind)
+    {
+        static (LayoutResult Result, int BodyWords) LayOut(PageFieldKind kind)
+        {
+            var measurer = new CountingMeasurer();
+            using var images = new ImageStore();
+            LayoutResult result = new DocumentLayout(new LayoutSettings { TextMeasurer = measurer }, images)
+                .Layout(Body(60, Field(new PageField(kind))), Small);
+            return (result, measurer.BodyWords);
+        }
+
+        // A page number needs nothing the pages after it tell. Lines that move to
+        // the next page are measured there again, so the count is not the lines'.
+        int once = LayOut(PageFieldKind.PageNumber).BodyWords;
+
+        (LayoutResult result, int bodyWords) = LayOut(kind);
+
+        Assert.True(result.Pages.Count >= 3);
+        Assert.Equal(once, bodyWords);
+        Assert.All(Headers(result), header => Assert.Equal("- " + result.Pages.Count + " -", header));
+    }
+
+    [Fact]
+    public void A_Page_Count_Beside_A_Page_Number_In_The_Body_Is_The_Documents()
+    {
+        // The body needs the count itself here, so it is laid out again with it.
+        RichTextDocument document = Body(30, Field(new PageField(PageFieldKind.PageCount)));
+        RichTextParagraph[] paragraphs = [.. document.Paragraphs];
+        paragraphs[0] = RichTextParagraph.Empty
+            .InsertText(0, "7", InlineStyle.Default with { PageField = new PageField(PageFieldKind.PageNumber) })
+            .InsertText(1, "/", InlineStyle.Default)
+            .InsertText(2, "77", InlineStyle.Default with { PageField = new PageField(PageFieldKind.PageCount) });
+        document = RichTextDocument.FromParagraphs(paragraphs).WithRunningContent(document.RunningContent);
+
+        LayoutResult result = Layout(document);
+
+        LayoutLine first = result.Pages[0].Lines.Single(line => line.ParagraphIndex == 0);
+        Assert.Equal("1/" + result.Pages.Count, string.Concat(first.Pieces.Select(piece => piece.Text)));
+        Assert.All(Headers(result), header => Assert.Equal("- " + result.Pages.Count + " -", header));
+    }
+
+    /// <summary>Counts how often a body line's "Line" is measured.</summary>
+    private sealed class CountingMeasurer : Broiler.Documents.Model.Fonts.IDocumentTextMeasurer
+    {
+        public int BodyWords { get; private set; }
+
+        public double MeasureAdvance(string text, BFontStyle font)
+        {
+            if (text == "Line")
+                BodyWords++;
+            return text.Length * font.Size / 2;
+        }
+
+        public double GetLineHeight(BFontStyle font) => font.Size;
+        public (double Ascent, double Descent, double LineGap) GetVerticalMetrics(BFontStyle font) => (font.Size * 0.8, font.Size * 0.2, 0);
+        public bool HasItalicFace(string? family) => true;
+        public double GetWhitespaceWidth(BFontStyle font) => font.Size / 2;
     }
 
     [Theory]
