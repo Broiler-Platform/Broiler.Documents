@@ -9,16 +9,6 @@ namespace Broiler.Documents.Pagination;
 // A composed table row, and how one is split where a page ends.
 public sealed partial class DocumentLayout
 {
-    /// <param name="EdgeRight">
-    /// The right edge of a floating table placed from the left, without its
-    /// distance from text: a table in the flow may stand beside it
-    /// (<c>BelowFloats</c>). Null for one placed otherwise.
-    /// </param>
-    private readonly record struct FloatBox(double Top, double Bottom, double Left, double Right, ShapeWrap Wrap, bool AllowOverlap = true, int ZOrder = 0, bool BehindText = false, double? EdgeRight = null);
-
-    /// <summary>The rows of a floating table still to stand on the next page, and where across.</summary>
-    private sealed record FloatCarry(List<RowBox> Rows, double Left, double Width, DocumentTable Table, ListNumberer HeaderStart, int RowOffset);
-
     /// <summary>
     /// A stretch of a cell a page may break before or after but not inside: one
     /// of its lines, or a whole row of a table nested in it. Measured from the

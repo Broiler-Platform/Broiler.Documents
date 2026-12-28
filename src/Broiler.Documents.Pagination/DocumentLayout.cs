@@ -578,22 +578,19 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
         int column = 0;
         int columnStart = 0;
 
-        // Floating tables stand on the page apart from the flow: their lines and
-        // boxes join the page when it is finished, the boxes they keep text out
-        // of are the page's, and a table taller than the room left carries its
-        // remaining rows to the next page.
-        var floatLines = new List<LayoutLine>();
-        var floatCells = new List<LayoutCell>();
-        var floatBoxes = new List<FloatBox>();
-        var pageFloatingTables = new List<LayoutFloatingTable>();
-        var floatCarry = new Queue<FloatCarry>();
+        var floats = new FloatingTables(this, document);
+        TextPlace Place() => new(setup, pages.Count + 1, pageTop, contentBottom, columns.Offset(column), columns.Width);
+
         // How far right of its place a table in the flow stands on this page,
         // beside a floating table (BelowFloats); its rows on a later page stand
         // in their place again.
         double tableAside = 0;
 
+        bool PageHasContent() =>
+            currentLines.Count > 0 || currentCells.Count > 0 || floats.Lines.Count > 0 || floats.Cells.Count > 0;
+
         bool ColumnHasContent() =>
-            currentLines.Count > columnStart || (column == 0 && (regionTop > pageTop || floatBoxes.Count > 0 ||
+            currentLines.Count > columnStart || (column == 0 && (regionTop > pageTop || floats.HasBoxes ||
                 _documentShapes.Any(shape => shape.Wraps && (shape.AnchorPage == pages.Count + 1 ||
                     (!shape.IsPageAnchored && _paragraphTops.ContainsKey(shape.ParagraphIndex))))));
 
@@ -602,191 +599,13 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
         var numbering = new ListNumberer();
         _lists = numbering;
 
-        // The footnotes cited on the page being filled, and how much of the
-        // foot of its text they take. The text's foot moves up by that much as
-        // each is cited, so everything below that measures room against
-        // contentBottom leaves room for them. A note is set on the page where
-        // it is first cited; in a continuous render, which has no page foot,
-        // footnotes follow the body with the endnotes. A note too tall for the
-        // room left under the line that cites it is split: what fits stays on
-        // that page and the rest continues at the foot of the next page, above
-        // that page's own notes (LibreOffice's footnote follow frames;
-        // quo_vadis_footnote.fodt, ergo_sum_footnote.fodt).
-        var pageNotes = new List<NotePart>();
-        var noteCarry = new List<NotePart>();
-        var placedNotes = new HashSet<DocumentNote>(ReferenceEqualityComparer.Instance);
-        var sectionNoteEnds = new Dictionary<SectionFootnotes, (int End, int Order)>();
-        foreach (DocumentSection section in document.Sections)
-            foreach (SectionFootnotes collection in section.FootnotesEnding)
-                sectionNoteEnds[collection] = (section.ParagraphEnd, sectionNoteEnds.Count);
-        var sectionNotes = sectionNoteEnds.Count == 0
-            ? new Queue<(int End, DocumentNote[] Notes)>()
-            : new Queue<(int End, DocumentNote[] Notes)>(visibleNotes
-                .Where(note => note.Section is not null && sectionNoteEnds.ContainsKey(note.Section))
-                .GroupBy(note => note.Section!)
-                .OrderBy(group => sectionNoteEnds[group.Key])
-                .Select(group => (End: sectionNoteEnds[group.Key].End, Notes: group.ToArray())));
-
+        // Notes a section collects at its end stand there; the other footnotes
+        // stand at the foot of the page that cites them, and the text's foot
+        // moves up as each is taken.
+        Dictionary<SectionFootnotes, (int End, int Order)> sectionNoteEnds = CollectedNoteEnds(document.Sections);
+        Queue<(int End, DocumentNote[] Notes)> sectionNotes = CollectedNotes(visibleNotes, sectionNoteEnds);
         bool IsCollected(DocumentNote note) => note.Section is not null && sectionNoteEnds.ContainsKey(note.Section);
-        double noteArea = 0;
-
-        // The height the footnotes cited in these lines would add to the page.
-        double NotesHeight(IEnumerable<LayoutLine> lines)
-        {
-            if (setup.Continuous)
-                return 0;
-
-            double height = 0;
-            bool first = pageNotes.Count == 0;
-            foreach (DocumentNote note in CitedNotes(lines))
-            {
-                if (note.Kind != NoteKind.Footnote || IsCollected(note) || placedNotes.Contains(note))
-                    continue;
-
-                if (first)
-                {
-                    height += SeparatorBlock;
-                    first = false;
-                }
-
-                height += NoteBlockFor(note, setup).Height;
-            }
-
-            return height;
-        }
-
-        // Takes the footnotes cited in lines just placed onto the page;
-        // cutShort when they are part of a row that could have been cut
-        // shorter on this page to leave its notes room.
-        void TakeNotes(IEnumerable<LayoutLine> lines, bool cutShort = false)
-        {
-            if (setup.Continuous)
-                return;
-
-            double citedBottom = double.NegativeInfinity;
-            foreach (LayoutLine line in lines)
-                citedBottom = Math.Max(citedBottom, line.Top + line.Height);
-            foreach (DocumentNote note in CitedNotes(lines))
-            {
-                if (note.Kind != NoteKind.Footnote || IsCollected(note) || !placedNotes.Add(note))
-                    continue;
-
-                NoteBlock block = NoteBlockFor(note, setup);
-                double separator = pageNotes.Count == 0 ? SeparatorBlock : 0;
-                int end = block.Lines.Count;
-                // A note keeps what fits under the text that cites it and in
-                // the share of the page notes may take, and continues on the
-                // next page; after a note that already continues there, it goes
-                // there whole. A note with no room at all goes on whole: its
-                // citation could not move (Cool16072_rowWithOwnFootnoteKeepsThePage.fodt).
-                // A row that could have been cut shorter to leave the note room
-                // is not cut for it, and its note is set whole under it as before.
-                double room = Math.Min(contentBottom - citedBottom, FootnoteRoom()) - separator;
-                if (end > 0 && block.Height > room)
-                {
-                    int fit = noteCarry.Count > 0 ? 0 : NoteLinesThatFit(block, 0, room, atLeastOne: false);
-                    end = fit == 0 && cutShort && noteCarry.Count == 0 ? block.Lines.Count : fit;
-                }
-                if (end == 0)
-                {
-                    noteCarry.Add(new NotePart(block, 0, block.Lines.Count));
-                    continue;
-                }
-
-                double height = NotePartHeight(block, 0, end) + separator;
-                pageNotes.Add(new NotePart(block, 0, end));
-                noteArea += height;
-                contentBottom -= height;
-                if (end < block.Lines.Count)
-                    noteCarry.Add(new NotePart(block, end, block.Lines.Count));
-            }
-        }
-
-        // How much more of the page the footnotes may take.
-        double FootnoteRoom() => (contentBottom + noteArea - pageTop) * MaxFootnoteShare - noteArea;
-
-        // Sets what was carried over from the page before at the foot of a new
-        // page, before anything cited on it, as much as fits.
-        void TakeCarriedNotes()
-        {
-            if (noteCarry.Count == 0)
-                return;
-
-            NotePart[] carried = [.. noteCarry];
-            noteCarry.Clear();
-            foreach (NotePart part in carried)
-            {
-                NoteBlock block = part.Block;
-                double separator = pageNotes.Count == 0 ? SeparatorBlock : 0;
-                int end = noteCarry.Count > 0 ? part.First
-                    : NoteLinesThatFit(block, part.First, Math.Min(contentBottom - pageTop, FootnoteRoom()) - separator, pageNotes.Count == 0);
-                if (end == part.First)
-                {
-                    noteCarry.Add(part);
-                    continue;
-                }
-
-                double height = NotePartHeight(block, part.First, end) + separator;
-                pageNotes.Add(part with { End = end });
-                noteArea += height;
-                contentBottom -= height;
-                if (end < part.End)
-                    noteCarry.Add(part with { First = end });
-            }
-        }
-
-        // Sets the page's footnotes at the foot of its text, under their line.
-        void SetNotes()
-        {
-            if (pageNotes.Count == 0)
-                return;
-
-            double foot = contentBottom + noteArea;
-            double top = foot - noteArea;
-            double left = _frame?.Left ?? setup.ContentLeftPoints;
-            double width = _frame?.Width ?? setup.ContentWidthPoints;
-            if (_drawsNoteSeparator)
-            {
-                currentCells.Add(new LayoutCell(
-                    new BRect(left, top + SeparatorGap, width * SeparatorWidthRatio, SeparatorThickness),
-                    _settings.DefaultForeground,
-                    default));
-            }
-
-            double noteTop = top + SeparatorBlock;
-            foreach (NotePart part in pageNotes)
-            {
-                NoteBlock block = part.Block;
-                double shiftX = left - block.OriginX;
-                bool whole = part.First == 0 && part.End == block.Lines.Count;
-                double start = whole || part.First >= block.Lines.Count ? 0 : block.Lines[part.First].Offset;
-                double partHeight = NotePartHeight(block, part.First, part.End);
-                for (int i = part.First; i < part.End; i++)
-                {
-                    (LayoutLine line, double offset) = block.Lines[i];
-                    line.Top = noteTop + offset - start;
-                    line.Shift(shiftX);
-                    currentLines.Add(line);
-                }
-
-                foreach ((LayoutCell cell, double offset) in block.Cells)
-                {
-                    double cellTop = offset + cell.Bounds.Top;
-                    if (!whole && (cellTop < start || cellTop >= start + partHeight))
-                        continue;
-                    currentCells.Add(new LayoutCell(
-                        new BRect(cell.Bounds.Left + shiftX, noteTop + cellTop - start,
-                            cell.Bounds.Width, cell.Bounds.Height),
-                        cell.Shading, cell.Borders));
-                }
-
-                noteTop += partHeight;
-            }
-
-            contentBottom = foot;
-            noteArea = 0;
-            pageNotes.Clear();
-        }
+        var footnotes = new PageFootnotes(this, IsCollected);
 
         void BreakPage(bool columnOverflow = false, bool parityBlank = false)
         {
@@ -794,18 +613,18 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             if (truncated)
                 return;
 
-            SetNotes();
+            contentBottom = footnotes.Set(setup, contentBottom, currentLines, currentCells);
             AddColumnSeparators(columnOverflow ? contentBottom : Math.Max(regionDepth, y));
             PaintSectionUntil(contentBottom);
             var inlineLines = new List<LayoutLine>(currentLines);
             var inlineCells = new List<LayoutCell>(currentCells);
-            currentLines.AddRange(floatLines);
-            currentCells.AddRange(floatCells);
+            currentLines.AddRange(floats.Lines);
+            currentCells.AddRange(floats.Cells);
             RunningContent savedRunning = _running;
             if (parityBlank)
                 _running = RunningContent.Empty;
             pages.Add(NewPage(pages.Count + 1, setup, currentLines, currentCells, sectionPaint,
-                pageFloatingTables, inlineLines, inlineCells, columnSeparators));
+                floats.Tables, inlineLines, inlineCells, columnSeparators));
             if (parityBlank)
             {
                 _running = savedRunning;
@@ -815,10 +634,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             columnSeparators = [];
             currentLines = [];
             currentCells = [];
-            floatLines = [];
-            floatCells = [];
-            pageFloatingTables = [];
-            floatBoxes.Clear();
+            floats.StartPage();
             column = 0;
             columnStart = 0;
 
@@ -847,7 +663,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             // sequence. Rebuild the text columns after that selection.
             columns = ColumnsOf(region, owner);
             y = pageTop;
-            TakeCarriedNotes();
+            contentBottom = footnotes.TakeCarried(pageTop, contentBottom);
             paintedSection = region;
             paintTop = y;
             regionTop = y;
@@ -858,275 +674,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                 truncated = true;
 
             if (!truncated)
-            {
-                int pending = floatCarry.Count;
-                while (pending-- > 0)
-                {
-                    FloatCarry carry = floatCarry.Dequeue();
-                    PlaceFloating(carry.Rows, carry.Left, pageTop, carry.Width, carry.Table, carry.HeaderStart, carry.RowOffset);
-                }
-            }
-        }
-
-        // The page's floating boxes as exclusions, for when the exclusions are
-        // made again part way down a page.
-        void AddFloatExclusions()
-        {
-            foreach (FloatBox box in floatBoxes)
-            {
-                if (!box.BehindText)
-                {
-                    _wrap.AddBox(box.Top, box.Bottom,
-                        box.Left - setup.ContentLeftPoints, box.Right - setup.ContentLeftPoints, box.Wrap);
-                }
-            }
-        }
-
-        // Places a floating table's rows from top down, out of the flow: y does
-        // not move. Rows that run past the foot of the page are cut where a row
-        // may be cut, and what is left goes to the top of the next page, as
-        // LibreOffice splits the frame it imports such a table into. True when
-        // none of it stands here: the whole table waits for the next page.
-        bool PlaceFloating(List<RowBox> rows, double left, double top, double width, DocumentTable table, ListNumberer headerStart, int rowOffset = 0)
-        {
-            TablePosition position = table.Position!;
-            double remainingHeight = rows.Sum(row => row.Height);
-            int pageNumber = pages.Count + 1;
-            var wrappingShapes = GetPageWrappingShapes(pageNumber, setup).ToList();
-
-            for (int attempt = 0; attempt < 16; attempt++)
-            {
-                double moved = top;
-                double tableLeft = left - position.LeftFromText;
-                double tableRight = left + width + position.RightFromText;
-                double tableTop = moved - position.TopFromText;
-                double tableBottom = moved + remainingHeight;
-
-                foreach (FloatBox other in floatBoxes)
-                {
-                    if ((!position.AllowOverlap || !other.AllowOverlap) &&
-                        tableLeft < other.Right &&
-                        tableRight > other.Left &&
-                        tableTop < other.Bottom &&
-                        tableBottom > other.Top)
-                    {
-                        moved = Math.Max(moved, other.Bottom + position.TopFromText);
-                        tableTop = moved - position.TopFromText;
-                        tableBottom = moved + remainingHeight;
-                    }
-                }
-
-                if (!position.AllowOverlap)
-                {
-                    foreach (var shapeBox in wrappingShapes)
-                    {
-                        if (tableLeft < shapeBox.Right &&
-                            tableRight > shapeBox.Left &&
-                            tableTop < shapeBox.Bottom &&
-                            tableBottom > shapeBox.Top)
-                        {
-                            moved = Math.Max(moved, shapeBox.Bottom + position.TopFromText);
-                            tableTop = moved - position.TopFromText;
-                            tableBottom = moved + remainingHeight;
-                        }
-                    }
-                }
-
-                if (moved <= top + 0.01)
-                    break;
-                top = moved;
-            }
-
-            if (top >= contentBottom - 0.01)
-            {
-                floatCarry.Enqueue(new FloatCarry(rows, left, width, table, headerStart, rowOffset));
-                return false;
-            }
-
-            int floatLinesStart = floatLines.Count;
-            int floatCellsStart = floatCells.Count;
-            double rowTop = top;
-            int headerCount = HeaderRowCount(table);
-            if (rowOffset >= headerCount && rowOffset > 0 && headerCount > 0)
-            {
-                ListNumberer saved = _lists;
-                List<RowBox> repeated;
-                try
-                {
-                    _lists = headerStart.Snapshot();
-                    repeated = ComposeTable(new DocumentTable(table.ParagraphIndex, table.ParagraphCount,
-                        [.. table.Rows.Take(headerCount)], table.ColumnWidths, table.CellPadding, position,
-                        preferredWidth: table.PreferredWidth, widthPercent: table.WidthPercent), document, setup, left, width);
-                }
-                finally { _lists = saved; }
-                // Leave space for at least a line of body content; an oversized header must not prevent progress.
-                double required = rows[0].CanSplit ? Math.Max(rows[0].MinimumHeight,
-                    rows[0].Contents.SelectMany(content => content.Pieces.Take(1)).Select(piece => piece.Bottom).DefaultIfEmpty(rows[0].Height).Min()) : rows[0].Height;
-                if (repeated.Sum(row => row.Height) + required <= contentBottom - rowTop)
-                    foreach (RowBox header in repeated)
-                    {
-                        header.PlaceAt(rowTop, 0, floatLines, floatCells, _paragraphTops);
-                        rowTop += header.Height;
-                    }
-            }
-            bool placed = false;
-            double totalFloatingHeight = rows.Sum(r => r.Height);
-            for (int i = 0; i < rows.Count; i++)
-            {
-                RowBox row = rows[i];
-                int actualRowIndex = rowOffset + i;
-                bool rowKeepWithNext = actualRowIndex < table.Rows.Count && table.Rows[actualRowIndex].KeepWithNext;
-                double nextOpening = i + 1 < rows.Count
-                    ? (rows[i + 1].CanSplit ? rows[i + 1].NestedPieces().FirstOrDefault().Bottom : rows[i + 1].Height)
-                    : 0;
-
-                if (table.KeepTogether && totalFloatingHeight <= contentBottom - pageTop && rowTop + totalFloatingHeight > contentBottom)
-                {
-                    if (placed || rowTop > pageTop + 0.01)
-                    {
-                        floatCarry.Enqueue(new FloatCarry(rows.GetRange(i, rows.Count - i), left, width, table, headerStart, actualRowIndex));
-                        break;
-                    }
-                }
-
-                if (rowKeepWithNext && i + 1 < rows.Count && rowTop + row.Height + nextOpening > contentBottom)
-                {
-                    if (placed || rowTop > pageTop + 0.01)
-                    {
-                        floatCarry.Enqueue(new FloatCarry(rows.GetRange(i, rows.Count - i), left, width, table, headerStart, actualRowIndex));
-                        break;
-                    }
-                }
-
-                if (rowTop + row.Height > contentBottom)
-                {
-                    bool canSplitRow = row.CanSplit && !(table.KeepTogether && totalFloatingHeight <= contentBottom - pageTop);
-                    // A first row is cut short of its stated floor, or with a cell
-                    // left empty, only where moving it would not help: at the top
-                    // of the page, or when it is taller than a page. Otherwise the
-                    // whole table goes to the next page, as an inline table's does
-                    // (tdf#170846: LibreOffice 26.2 moves the frame forward).
-                    bool strand = !placed && (rowTop <= pageTop + 0.01 || row.Height > contentBottom - pageTop);
-                    if (canSplitRow && row.SplitAt(contentBottom - rowTop, allowStranding: strand) is (RowBox fitted, var rest))
-                    {
-                        fitted.PlaceAt(rowTop, 0, floatLines, floatCells, _paragraphTops);
-                        rowTop += fitted.Height;
-                        placed = true;
-                        if (rest is null)
-                            continue;
-
-                        var carried = new List<RowBox> { rest };
-                        carried.AddRange(rows.Skip(i + 1));
-                        floatCarry.Enqueue(new FloatCarry(carried, left, width, table, headerStart, rowOffset + i));
-                        break;
-                    }
-
-                    if (placed || (row.Height <= contentBottom - pageTop && rowTop > pageTop + 0.01))
-                    {
-                        floatCarry.Enqueue(new FloatCarry(rows.GetRange(i, rows.Count - i), left, width, table, headerStart, rowOffset + i));
-                        break;
-                    }
-                }
-
-                row.PlaceAt(rowTop, 0, floatLines, floatCells, _paragraphTops);
-                rowTop += row.Height;
-                placed = true;
-            }
-
-            // Text runs beside the table where a side of the column has room for
-            // it, and below it where neither does.
-            if (!placed) return rows.Count > 0;
-
-            var thisTableCells = floatCells.GetRange(floatCellsStart, floatCells.Count - floatCellsStart);
-            var thisTableLines = floatLines.GetRange(floatLinesStart, floatLines.Count - floatLinesStart);
-            var tableBounds = new BRect(left, top, width, Math.Max(0, rowTop - top));
-            pageFloatingTables.Add(new LayoutFloatingTable(
-                tableBounds,
-                thisTableCells,
-                thisTableLines,
-                position.ZOrder,
-                position.BehindText,
-                position.AllowOverlap));
-
-            double boxLeft = left - position.LeftFromText;
-            double boxRight = left + width + position.RightFromText;
-            double columnLeft = setup.ContentLeftPoints + columns.Offset(column);
-            double room = Math.Max(boxLeft - columnLeft, columnLeft + columns.Width - boxRight);
-            var box = new FloatBox(
-                top - position.TopFromText,
-                rowTop + position.BottomFromText,
-                boxLeft,
-                boxRight,
-                room >= MinimumWrapRoom ? ShapeWrap.Square : ShapeWrap.TopAndBottom,
-                position.AllowOverlap,
-                position.ZOrder,
-                position.BehindText,
-                position.HorizontalAlignment is TableAlignment.None or TableAlignment.Start ? left + width : null);
-            floatBoxes.Add(box);
-            if (!position.BehindText)
-            {
-                _wrap.AddBox(box.Top, box.Bottom,
-                    box.Left - setup.ContentLeftPoints, box.Right - setup.ContentLeftPoints, box.Wrap);
-            }
-            return false;
-        }
-
-        // Where a table in the flow can start: below every floating table on the
-        // page that it would run into, as LibreOffice moves an inline table down
-        // past one (testInlineTableShiftDown) rather than drawing the two over
-        // each other. The whole table moves, not the rows that meet it, so a
-        // table is not cut in two around the one beside it.
-        //
-        // A floating table placed from the left is passed on its right instead
-        // when the table fits between it and the column's right edge: Writer
-        // shifts an inline table right of the split frame a floating table is
-        // imported as rather than down (SwTabFrame::CalcFlyOffsets, which
-        // measures the room from the frame's edge without its distance from
-        // text, then stands the table that distance off it; tdf134227.docx).
-        // aside is how far right that moves the table.
-        double BelowFloats(double top, List<RowBox> rows, double shift, out double aside)
-        {
-            aside = 0;
-            if (!rows.Any(row => row.Boxes.Count > 0))
-                return top;
-
-            int pageNumber = pages.Count + 1;
-            var wrappingShapes = GetPageWrappingShapes(pageNumber, setup).ToList();
-            if (floatBoxes.Count == 0 && wrappingShapes.Count == 0)
-                return top;
-
-            double left = rows.SelectMany(row => row.Boxes).Min(box => box.Left) + shift;
-            double right = rows.SelectMany(row => row.Boxes).Max(box => box.Left + box.Width) + shift;
-            double height = rows.Sum(row => row.Height);
-            double columnRight = setup.ContentLeftPoints + shift + columns.Width;
-            for (int attempt = 0; attempt < 8; attempt++)
-            {
-                double moved = top;
-                double bottom = Math.Min(top + height, contentBottom);
-                foreach (FloatBox box in floatBoxes)
-                {
-                    if (box.BehindText || !(box.Left < right + aside && box.Right > left + aside && box.Top < bottom && box.Bottom > top))
-                        continue;
-                    if (box.EdgeRight is double edge && edge + (right - left) <= columnRight + 0.01)
-                        aside = Math.Max(aside, box.Right - left);
-                    else
-                        moved = Math.Max(moved, box.Bottom);
-                }
-
-                foreach (var shapeBox in wrappingShapes)
-                {
-                    if (shapeBox.Left < right + aside && shapeBox.Right > left + aside && shapeBox.Top < bottom && shapeBox.Bottom > top)
-                        moved = Math.Max(moved, shapeBox.Bottom);
-                }
-
-                if (moved <= top)
-                    break;
-
-                top = moved;
-                aside = 0;
-            }
-
-            return top;
+                floats.PlaceCarried(Place());
         }
 
         // Where a floating table stands, and the rows it is drawn as.
@@ -1159,9 +707,9 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             // A table that moves on whole takes the paragraph it hangs from with
             // it, as LibreOffice moves the frame's anchor forward (tdf#170846):
             // the text after it continues on the next page, below the table.
-            if (PlaceFloating(rows, left, top, width, table, headerStart) &&
+            if (floats.Place(rows, left, top, width, table, headerStart, Place()) &&
                 position.VerticalAnchor == TableAnchor.Text && !setup.Continuous && columns.Count == 1 &&
-                (currentLines.Count > 0 || floatLines.Count > 0 || currentCells.Count > 0 || floatCells.Count > 0))
+                PageHasContent())
             {
                 BreakPage();
             }
@@ -1285,7 +833,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                             }
                         }
 
-                        AddFloatExclusions();
+                        floats.AddExclusions(setup);
                     }
                 }
             }
@@ -1293,7 +841,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             AddColumnSeparators(Math.Max(regionDepth, y));
             PaintSectionUntil(Math.Max(regionDepth, y));
             region = next;
-            bool pageHasContent = currentLines.Count > 0 || currentCells.Count > 0 || floatLines.Count > 0 || floatCells.Count > 0;
+            bool pageHasContent = PageHasContent();
             paintedSection = opensPage && pageHasContent ? null : next;
             paintTop = y;
 
@@ -1340,7 +888,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             int linesFrom = currentLines.Count;
             int cellsFrom = currentCells.Count;
             row.PlaceAt(y, columns.Offset(column) + tableAside, currentLines, currentCells, _paragraphTops);
-            TakeNotes(currentLines.Skip(linesFrom), row.CanSplit);
+            contentBottom = footnotes.Take(currentLines.Skip(linesFrom), setup, pageTop, contentBottom, row.CanSplit);
             if (region is not null && columns.Count > 1)
             {
                 regionLines.Add(new FlowItem(
@@ -1375,7 +923,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                     _paragraphTops.TryGetValue(shape.ParagraphIndex, out double anchor))
                     AddWrap(shape, shape.TopOnPage(anchor));
             }
-            AddFloatExclusions();
+            floats.AddExclusions(setup);
         }
 
         void PlaceSectionNotes(int paragraphEnd)
@@ -1455,9 +1003,9 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                 // Finish floating content on its owning section's paper before a
                 // following section changes the page geometry or running content.
                 if (opensPage && !setup.Continuous)
-                    while (floatCarry.Count > 0 && !truncated) BreakPage();
+                    while (floats.HasMore && !truncated) BreakPage();
                 if (truncated) break;
-                bool startsPage = !setup.Continuous && (currentLines.Count > 0 || currentCells.Count > 0 || floatLines.Count > 0 || floatCells.Count > 0) && opensPage;
+                bool startsPage = !setup.Continuous && PageHasContent() && opensPage;
                 EnterRegion(section, startsPage, opensPage);
             }
 
@@ -1466,7 +1014,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                 bool pageBreak = table.PageBreakBefore || sectionBreaksPage || softPageBreak;
                 if (setup.Continuous)
                     ignoredBreaks++;
-                else if (pageBreak && (currentLines.Count > 0 || floatLines.Count > 0 || currentCells.Count > 0 || floatCells.Count > 0))
+                else if (pageBreak && PageHasContent())
                 {
                     OwnBreak();
                     BreakPage();
@@ -1516,14 +1064,14 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                 List<RowBox> composedRows = ComposeTable(table, document, setup, setup.ContentLeftPoints, columns.Width);
                 if (!setup.Continuous)
                     StackOversizedSpans(composedRows, table, HeaderRowCount(table), contentBottom - pageTop);
-                y = BelowFloats(y, composedRows, columns.Offset(column), out tableAside);
+                y = floats.Below(y, composedRows, Place(), out tableAside);
                 double totalTableHeight = composedRows.Sum(row => row.Height);
                 if (table.KeepTogether && !setup.Continuous && totalTableHeight <= contentBottom - pageTop && y + totalTableHeight > contentBottom && ColumnHasContent())
                 {
                     if (region is not null && columns.Count > 1)
                         regionUnbalanced = true;
                     BreakColumn();
-                    y = BelowFloats(y, composedRows, columns.Offset(column), out tableAside);
+                    y = floats.Below(y, composedRows, Place(), out tableAside);
                 }
                 if (table.KeepWithNext && region is not null && columns.Count > 1)
                     regionUnbalanced = true;
@@ -1678,7 +1226,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                             ContinueTable(inHeader, row);
                         if (truncated)
                             break;
-                        if (y + row.Height > contentBottom - NotesHeight(row.Lines))
+                        if (y + row.Height > contentBottom - footnotes.HeightOf(row.Lines, setup))
                         {
                             bool hasNestedTables = row.Contents.Any(c => c.Cell is not null && c.Cell.Tables.Count > 0);
                             bool canSplitRow = !inHeader
@@ -1752,7 +1300,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
             // Silently doing nothing would be the wrong kind of quiet, so the
             // note below says the breaks were ignored and why.
             bool styleBreaksPage = style.PageBreakBefore || sectionBreaksPage || softPageBreak;
-            if (styleBreaksPage && !setup.Continuous && (currentLines.Count > 0 || floatLines.Count > 0))
+            if (styleBreaksPage && !setup.Continuous && (currentLines.Count > 0 || floats.Lines.Count > 0))
             {
                 OwnBreak();
                 BreakPage();
@@ -1963,7 +1511,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                     currentLines.Skip(columnStart).Any(line => line.ParagraphIndex == paragraphIndex - 1);
                 if ((style.KeepTogether || style.KeepWithNext) && !continuesKeptRun &&
                     required <= capacity &&
-                    y + spacingBefore + required > contentBottom - NotesHeight(composed.Lines) &&
+                    y + spacingBefore + required > contentBottom - footnotes.HeightOf(composed.Lines, setup) &&
                     ColumnHasContent())
                 {
                     regionUnbalanced = true;
@@ -2148,7 +1696,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                 // A line that cites a footnote needs room for the note at the
                 // foot of the page as well as for itself.
                 double room = line.Height - (_styleDefaults.ProportionalSpacingRunsPastBottom ? line.ProportionalExtra : 0);
-                if (y + room > contentBottom - NotesHeight([line]) && (ColumnHasContent() || y > pageTop + 0.01) && !heldByOwnShapes)
+                if (y + room > contentBottom - footnotes.HeightOf([line], setup) && (ColumnHasContent() || y > pageTop + 0.01) && !heldByOwnShapes)
                 {
                     // A paragraph that moves on whole takes the shapes anchored
                     // to it along: they are not drawn on the page it left, and
@@ -2205,7 +1753,7 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
                     line.BorderJoinsPrevious = first && joinsAbove;
                 }
                 currentLines.Add(line);
-                TakeNotes([line]);
+                contentBottom = footnotes.Take([line], setup, pageTop, contentBottom);
                 y += line.Height;
 
                 // What balancing needs to share the lines out again: the space
@@ -2310,18 +1858,18 @@ public sealed partial class DocumentLayout(LayoutSettings settings, ImageStore i
 
         // A floating table that ran past the last page of text still has rows
         // to stand on the pages after it.
-        while ((floatCarry.Count > 0 || noteCarry.Count > 0) && !truncated)
+        while ((floats.HasMore || footnotes.HasMore) && !truncated)
             BreakPage();
 
-        SetNotes();
+        contentBottom = footnotes.Set(setup, contentBottom, currentLines, currentCells);
         AddColumnSeparators(Math.Max(regionDepth, y));
         var finalInlineLines = new List<LayoutLine>(currentLines);
         var finalInlineCells = new List<LayoutCell>(currentCells);
-        currentLines.AddRange(floatLines);
-        currentCells.AddRange(floatCells);
+        currentLines.AddRange(floats.Lines);
+        currentCells.AddRange(floats.Cells);
         if (!truncated && (currentLines.Count > 0 || currentCells.Count > 0 || pages.Count == 0))
             pages.Add(NewPage(pages.Count + 1, setup, currentLines, currentCells, sectionPaint,
-                pageFloatingTables, finalInlineLines, finalInlineCells, columnSeparators));
+                floats.Tables, finalInlineLines, finalInlineCells, columnSeparators));
 
         // A shape anchored to a page the text never reached still has to stand
         // on it, so the pages up to it are made, empty but for their running
