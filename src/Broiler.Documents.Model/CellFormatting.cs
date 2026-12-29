@@ -156,8 +156,7 @@ public static class CellCoercion
         if (trimmed.EndsWith('%'))
         {
             string numPart = trimmed[..^1].Trim();
-            if (double.TryParse(numPart, NumberStyles.Float | NumberStyles.AllowThousands, culture, out _) ||
-                double.TryParse(numPart, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out _))
+            if (CellNumberText.TryParse(numPart, culture, CultureInfo.InvariantCulture, out _))
                 return CellDataType.Percentage;
         }
 
@@ -166,8 +165,7 @@ public static class CellCoercion
             trimmed.StartsWith('$') || trimmed.StartsWith('€') || trimmed.StartsWith('£') || trimmed.StartsWith('¥'))
         {
             string clean = trimmed.Replace(currSymbol, "").Replace("$", "").Replace("€", "").Replace("£", "").Replace("¥", "").Trim();
-            if (double.TryParse(clean, NumberStyles.Float | NumberStyles.AllowThousands, culture, out _) ||
-                double.TryParse(clean, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out _))
+            if (CellNumberText.TryParse(clean, culture, CultureInfo.InvariantCulture, out _))
                 return CellDataType.Currency;
         }
 
@@ -183,12 +181,11 @@ public static class CellCoercion
         if (TimeRegex.IsMatch(trimmed))
             return CellDataType.Time;
 
-        if (long.TryParse(trimmed, NumberStyles.Integer | NumberStyles.AllowThousands, culture, out _) ||
-            long.TryParse(trimmed, NumberStyles.Integer | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out _))
+        if (CellNumberText.IsInteger(trimmed, culture) ||
+            CellNumberText.IsInteger(trimmed, CultureInfo.InvariantCulture))
             return CellDataType.Integer;
 
-        if (double.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, culture, out _) ||
-            double.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out _))
+        if (CellNumberText.TryParse(trimmed, culture, CultureInfo.InvariantCulture, out _))
             return CellDataType.Decimal;
 
         return CellDataType.Text;
@@ -254,8 +251,7 @@ public static class CellCoercion
                 if (trimmed.EndsWith('%'))
                 {
                     string pct = trimmed[..^1].Trim();
-                    if (double.TryParse(pct, NumberStyles.Float | NumberStyles.AllowThousands, culture, out double pVal) ||
-                        double.TryParse(pct, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out pVal))
+                    if (CellNumberText.TryParse(pct, culture, CultureInfo.InvariantCulture, out double pVal))
                     {
                         result = pVal / 100.0;
                         return true;
@@ -267,20 +263,21 @@ public static class CellCoercion
                     trimmed.StartsWith('$') || trimmed.StartsWith('€') || trimmed.StartsWith('£') || trimmed.StartsWith('¥'))
                 {
                     string clean = trimmed.Replace(curr, "").Replace("$", "").Replace("€", "").Replace("£", "").Replace("¥", "").Trim();
-                    if (double.TryParse(clean, NumberStyles.Float | NumberStyles.AllowThousands, culture, out double cVal) ||
-                        double.TryParse(clean, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out cVal))
+                    if (CellNumberText.TryParse(clean, culture, CultureInfo.InvariantCulture, out double cVal))
                     {
                         result = cVal;
                         return true;
                     }
                 }
 
-                if (double.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, culture, out double dVal) ||
-                    double.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out dVal))
+                if (CellNumberText.TryParse(trimmed, culture, CultureInfo.InvariantCulture, out double dVal))
                 {
                     result = dVal;
                     return true;
                 }
+
+                if (CellNumberText.IsMisgroupedNumber(trimmed))
+                    return false;
 
                 if (DateTime.TryParse(trimmed, culture, DateTimeStyles.None, out var dtVal) ||
                     DateTime.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.None, out dtVal))
@@ -391,6 +388,9 @@ public static class CellCoercion
         }
 
         string s = value.ToString()?.Trim() ?? string.Empty;
+        if (CellNumberText.IsMisgroupedNumber(s))
+            return false;
+
         if (DateTime.TryParse(s, culture, DateTimeStyles.None, out result) ||
             DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out result))
             return true;
@@ -457,6 +457,9 @@ public static class CellNumberFormatter
         public double? ConditionValue { get; set; }
         public BColor? Color { get; set; }
         public string? CurrencySymbol { get; set; }
+
+        /// <summary>The language a <c>[$-407]</c> tag states for the names of months and days.</summary>
+        public CultureInfo? NameCulture { get; set; }
         public string RawPattern { get; set; } = string.Empty;
         public bool IsGeneral { get; set; }
         public bool IsText { get; set; }
@@ -468,7 +471,7 @@ public static class CellNumberFormatter
         public int MaxDecDigits { get; set; } = 0;
         public bool HasThousandsGrouping { get; set; }
         public bool HasScientific { get; set; }
-        public int ExpDigits { get; set; } = 2;
+        public FractionPattern? Fraction { get; set; }
         public string Prefix { get; set; } = string.Empty;
         public string Suffix { get; set; } = string.Empty;
 
@@ -491,6 +494,20 @@ public static class CellNumberFormatter
         }
     }
 
+    /// <summary>The <c># ?/?</c> of a section.</summary>
+    /// <param name="HasWhole">Whether the whole part stands before the fraction, and not in its numerator.</param>
+    /// <param name="Separator">What stands between the whole part and the numerator.</param>
+    /// <param name="Denominator">The denominator the pattern states, or 0 if the closest one is looked for.</param>
+    /// <param name="MaxDenominator">The largest denominator to look for.</param>
+    private sealed record FractionPattern(bool HasWhole, string Separator, int Denominator, int MaxDenominator);
+
+    /// <summary>A character of a section, and whether it is text rather than a symbol of the pattern.</summary>
+    private readonly record struct PatternChar(char Value, bool IsLiteral)
+    {
+        public bool Is(char symbol) => !IsLiteral && Value == symbol;
+        public bool IsDigit => !IsLiteral && Value is ('0' or '#' or '?');
+    }
+
     /// <summary>
     /// Formats a <see cref="CellValue"/> using an Excel or spreadsheet format string and culture.
     /// </summary>
@@ -510,7 +527,7 @@ public static class CellNumberFormatter
             CellDataType inferred = value.IsEmpty ? CellDataType.Empty :
                 value.IsNumber ? (value.Number == Math.Floor(value.Number) ? CellDataType.Integer : CellDataType.Decimal) :
                 value.IsBoolean ? CellDataType.Boolean : CellDataType.Text;
-            return new FormattedCellResult(value.Format(), null, inferred);
+            return new FormattedCellResult(value.IsNumber ? FormatGeneral(value.Number, culture) : value.Format(), null, inferred);
         }
 
         var sections = ParseSections(formatString);
@@ -545,6 +562,11 @@ public static class CellNumberFormatter
     /// <summary>Formats a text string.</summary>
     public static FormattedCellResult Format(string? text, string? formatString = null, CultureInfo? culture = null) =>
         Format(CellValue.FromText(text ?? string.Empty), formatString, culture);
+
+    private static string FormatGeneral(double value, CultureInfo culture) =>
+        value == Math.Floor(value) && Math.Abs(value) < 1e15
+            ? ((long)value).ToString(culture)
+            : value.ToString("G15", culture);
 
     private static FormatSection SelectSection(List<FormatSection> sections, double originalVal, out double valueToFormat)
     {
@@ -607,12 +629,12 @@ public static class CellNumberFormatter
         bool use1904)
     {
         if (section.IsGeneral)
-            return new FormattedCellResult(val.ToString("G15", culture), section.Color, CellDataType.Decimal);
+            return new FormattedCellResult(FormatGeneral(val, culture), section.Color, CellDataType.Decimal);
 
         if (section.IsDateTime)
         {
             DateTime dt = CellDateSerial.FromSerial(val, use1904);
-            string formattedDate = FormatDateTime(dt, val, section.RawPattern, culture);
+            string formattedDate = FormatDateTime(dt, val, section.RawPattern, culture, section.NameCulture ?? culture);
             return new FormattedCellResult(formattedDate, section.Color, CellDataType.DateTime);
         }
 
@@ -631,9 +653,13 @@ public static class CellNumberFormatter
         else if (section.HasScientific)
         {
             string fmt = "E" + Math.Max(0, section.MaxDecDigits);
-            string rawSci = displayVal.ToString(fmt, culture);
+            string rawSci = Math.Abs(displayVal).ToString(fmt, culture);
             // Normalize 3-digit exponent to 2-digit standard e.g. E+004 -> E+04
             numText = Regex.Replace(rawSci, @"(E[+-])0(\d{2})$", "$1$2");
+        }
+        else if (section.Fraction is { } fraction)
+        {
+            numText = FormatFraction(Math.Abs(displayVal), fraction, section, culture);
         }
         else
         {
@@ -644,26 +670,7 @@ public static class CellNumberFormatter
             double intPart = Math.Truncate(rounded);
             double fracPart = rounded - intPart;
 
-            string intStr;
-            if (intPart == 0 && section.MinIntDigits == 0)
-            {
-                intStr = string.Empty;
-            }
-            else
-            {
-                intStr = intPart.ToString("F0", CultureInfo.InvariantCulture).PadLeft(section.MinIntDigits, '0');
-                if (section.HasThousandsGrouping && intStr.Length > 3)
-                {
-                    string groupSep = culture.NumberFormat.NumberGroupSeparator;
-                    int firstGroup = (intStr.Length - 1) % 3 + 1;
-                    var sb = new StringBuilder();
-                    sb.Append(intStr, 0, firstGroup);
-                    for (int i = firstGroup; i < intStr.Length; i += 3)
-                        sb.Append(groupSep).Append(intStr, i, 3);
-
-                    intStr = sb.ToString();
-                }
-            }
+            string intStr = FormatWhole(intPart, section, culture);
 
             string fracStr = string.Empty;
             if (section.MaxDecDigits > 0)
@@ -680,7 +687,8 @@ public static class CellNumberFormatter
         }
 
         var sbFinal = new StringBuilder();
-        if (wasOriginallyNegative && !section.RawPattern.Contains('-') && !section.RawPattern.Contains('('))
+        string literals = section.Prefix + section.Suffix;
+        if (wasOriginallyNegative && !literals.Contains('-') && !literals.Contains('('))
             sbFinal.Append('-');
 
         sbFinal.Append(section.Prefix);
@@ -695,10 +703,89 @@ public static class CellNumberFormatter
         return new FormattedCellResult(sbFinal.ToString(), section.Color, dtResult);
     }
 
-    private static string FormatDateTime(DateTime dt, double rawSerial, string pattern, CultureInfo culture)
+    private static string FormatWhole(double whole, FormatSection section, CultureInfo culture)
+    {
+        if (whole == 0 && section.MinIntDigits == 0)
+            return string.Empty;
+
+        string digits = whole.ToString("F0", CultureInfo.InvariantCulture).PadLeft(section.MinIntDigits, '0');
+        if (!section.HasThousandsGrouping)
+            return digits;
+
+        // The culture's group sizes, from the right. The last one repeats, unless it is 0.
+        int[] sizes = culture.NumberFormat.NumberGroupSizes;
+        var grouped = new StringBuilder(digits);
+        int position = digits.Length;
+        for (int i = 0; sizes.Length > 0; i++)
+        {
+            int size = sizes[Math.Min(i, sizes.Length - 1)];
+            position -= size;
+            if (size == 0 || position <= 0)
+                break;
+            grouped.Insert(position, culture.NumberFormat.NumberGroupSeparator);
+        }
+        return grouped.ToString();
+    }
+
+    private static string FormatFraction(double value, FractionPattern fraction, FormatSection section, CultureInfo culture)
+    {
+        double whole = fraction.HasWhole ? Math.Floor(value) : 0;
+        double rest = value - whole;
+        double numerator;
+        int denominator = fraction.Denominator;
+        if (denominator > 0)
+        {
+            numerator = Math.Round(rest * denominator, MidpointRounding.AwayFromZero);
+        }
+        else
+        {
+            // The closest fraction, and of two as close the one with the smaller denominator.
+            denominator = 1;
+            numerator = Math.Round(rest, MidpointRounding.AwayFromZero);
+            double error = Math.Abs(rest - numerator);
+            for (int candidate = 2; candidate <= fraction.MaxDenominator && error > 1e-12; candidate++)
+            {
+                double above = Math.Round(rest * candidate, MidpointRounding.AwayFromZero);
+                double distance = Math.Abs(rest - above / candidate);
+                if (distance < error - 1e-12)
+                    (numerator, denominator, error) = (above, candidate, distance);
+            }
+        }
+
+        if (fraction.HasWhole)
+        {
+            if (numerator == denominator)
+            {
+                whole++;
+                numerator = 0;
+            }
+            if (numerator == 0)
+                return whole == 0 ? "0" : FormatWhole(whole, section, culture);
+        }
+
+        string wholeText = fraction.HasWhole ? FormatWhole(whole, section, culture) : string.Empty;
+        return (wholeText.Length > 0 ? wholeText + fraction.Separator : string.Empty) +
+            numerator.ToString("F0", CultureInfo.InvariantCulture) + "/" + denominator.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <param name="culture">The culture of the numbers.</param>
+    /// <param name="names">The culture of the names of months and days.</param>
+    private static string FormatDateTime(DateTime dt, double rawSerial, string pattern, CultureInfo culture, CultureInfo names)
     {
         var tokens = TokenizeDateTimePattern(pattern);
         var sb = new StringBuilder();
+        double elapsedSeconds = rawSerial * 86400;
+
+        // A pattern that shows parts of a second rounds to the last one, and the minutes carry.
+        int fractionDigits = tokens.Where(t => t.Type == DtTokenType.SecondFraction).Select(t => t.Text.Length).DefaultIfEmpty(0).Max();
+        if (fractionDigits > 0)
+        {
+            fractionDigits = Math.Min(fractionDigits, 7);
+            long unit = (long)Math.Pow(10, 7 - fractionDigits);
+            long ticks = dt.Ticks / unit * unit + (dt.Ticks % unit * 2 >= unit ? unit : 0);
+            dt = new DateTime(Math.Min(ticks, DateTime.MaxValue.Ticks));
+            elapsedSeconds = Math.Round(elapsedSeconds, fractionDigits, MidpointRounding.AwayFromZero);
+        }
 
         bool hasAmPm = tokens.Any(t => t.Type == DtTokenType.AmPm);
 
@@ -714,10 +801,10 @@ public static class CellNumberFormatter
                     sb.Append(dt.ToString("yy", culture));
                     break;
                 case DtTokenType.MonthLong:
-                    sb.Append(culture.DateTimeFormat.GetMonthName(dt.Month));
+                    sb.Append(names.DateTimeFormat.GetMonthName(dt.Month));
                     break;
                 case DtTokenType.MonthShort:
-                    sb.Append(culture.DateTimeFormat.GetAbbreviatedMonthName(dt.Month));
+                    sb.Append(names.DateTimeFormat.GetAbbreviatedMonthName(dt.Month));
                     break;
                 case DtTokenType.Month2:
                     sb.Append(dt.Month.ToString("D2", CultureInfo.InvariantCulture));
@@ -726,10 +813,10 @@ public static class CellNumberFormatter
                     sb.Append(dt.Month.ToString(CultureInfo.InvariantCulture));
                     break;
                 case DtTokenType.DayLong:
-                    sb.Append(culture.DateTimeFormat.GetDayName(dt.DayOfWeek));
+                    sb.Append(names.DateTimeFormat.GetDayName(dt.DayOfWeek));
                     break;
                 case DtTokenType.DayShort:
-                    sb.Append(culture.DateTimeFormat.GetAbbreviatedDayName(dt.DayOfWeek));
+                    sb.Append(names.DateTimeFormat.GetAbbreviatedDayName(dt.DayOfWeek));
                     break;
                 case DtTokenType.Day2:
                     sb.Append(dt.Day.ToString("D2", CultureInfo.InvariantCulture));
@@ -761,18 +848,23 @@ public static class CellNumberFormatter
                 case DtTokenType.Second1:
                     sb.Append(dt.Second.ToString(CultureInfo.InvariantCulture));
                     break;
+                case DtTokenType.SecondFraction:
+                    sb.Append(culture.NumberFormat.NumberDecimalSeparator);
+                    sb.Append((dt.Ticks % TimeSpan.TicksPerSecond).ToString("D7", CultureInfo.InvariantCulture)
+                        .PadRight(t.Text.Length, '0')[..t.Text.Length]);
+                    break;
                 case DtTokenType.AmPm:
                     sb.Append(dt.Hour >= 12 ? (t.Text.Contains("pm", StringComparison.Ordinal) ? "pm" : "PM") :
                                               (t.Text.Contains("am", StringComparison.Ordinal) ? "am" : "AM"));
                     break;
                 case DtTokenType.ElapsedHours:
-                    sb.Append(FormatElapsed(rawSerial * 24, t.Text.Length));
+                    sb.Append(FormatElapsed(fractionDigits > 0 ? elapsedSeconds / 3600 : rawSerial * 24, t.Text.Length));
                     break;
                 case DtTokenType.ElapsedMinutes:
-                    sb.Append(FormatElapsed(rawSerial * 1440, t.Text.Length));
+                    sb.Append(FormatElapsed(fractionDigits > 0 ? elapsedSeconds / 60 : rawSerial * 1440, t.Text.Length));
                     break;
                 case DtTokenType.ElapsedSeconds:
-                    sb.Append(FormatElapsed(rawSerial * 86400, t.Text.Length));
+                    sb.Append(FormatElapsed(elapsedSeconds, t.Text.Length));
                     break;
                 case DtTokenType.Literal:
                     sb.Append(t.Text);
@@ -812,7 +904,7 @@ public static class CellNumberFormatter
         Year4, Year2, MonthLong, MonthShort, Month2, Month1,
         DayLong, DayShort, Day2, Day1, Hour2, Hour1,
         Minute2, Minute1, Second2, Second1, AmPm,
-        ElapsedHours, ElapsedMinutes, ElapsedSeconds, Literal
+        ElapsedHours, ElapsedMinutes, ElapsedSeconds, SecondFraction, Literal
     }
 
     private readonly record struct DtToken(DtTokenType Type, string Text);
@@ -875,6 +967,17 @@ public static class CellNumberFormatter
             {
                 rawTokens.Add(new DtToken(DtTokenType.AmPm, pattern.Substring(i, 3)));
                 i += 3;
+                continue;
+            }
+
+            if (ch == '.' && i + 1 < n && pattern[i + 1] == '0' &&
+                rawTokens.Count > 0 && rawTokens[^1].Type is (DtTokenType.Second1 or DtTokenType.Second2 or DtTokenType.ElapsedSeconds))
+            {
+                int zeros = 1;
+                while (i + 1 + zeros < n && pattern[i + 1 + zeros] == '0')
+                    zeros++;
+                rawTokens.Add(new DtToken(DtTokenType.SecondFraction, pattern.Substring(i + 1, zeros)));
+                i += 1 + zeros;
                 continue;
             }
 
@@ -1010,48 +1113,7 @@ public static class CellNumberFormatter
     private static FormatSection ParseSingleSection(string raw)
     {
         var section = new FormatSection();
-        string clean = raw.Trim();
-
-        // 1. Parse bracketed tags: [Red], [>100], [$$-409]
-        while (clean.StartsWith('['))
-        {
-            int closeIdx = clean.IndexOf(']');
-            if (closeIdx < 0) break;
-
-            string tag = clean.Substring(1, closeIdx - 1).Trim();
-
-            if (ElapsedUnit(tag) != DtTokenType.Literal)
-                break;
-
-            // Color tag
-            if (TryParseColor(tag, out var color))
-            {
-                section.Color = color;
-                clean = clean[(closeIdx + 1)..].Trim();
-                continue;
-            }
-
-            // Condition tag: [>100], [<=50]
-            if (TryParseCondition(tag, out var op, out var thresh))
-            {
-                section.ConditionOperator = op;
-                section.ConditionValue = thresh;
-                clean = clean[(closeIdx + 1)..].Trim();
-                continue;
-            }
-
-            // Currency tag: [$$-409], [$€-407]
-            if (tag.StartsWith('$'))
-            {
-                string currPart = tag[1..];
-                int dashIdx = currPart.IndexOf('-');
-                section.CurrencySymbol = dashIdx >= 0 ? currPart[..dashIdx] : currPart;
-                clean = clean[(closeIdx + 1)..].Trim();
-                continue;
-            }
-
-            break;
-        }
+        string clean = ReadTags(raw.Trim(), section);
 
         section.RawPattern = clean;
 
@@ -1067,109 +1129,251 @@ public static class CellNumberFormatter
             return section;
         }
 
+        List<PatternChar> chars = Scan(clean, out bool hasElapsedUnit);
+
         // Check if date / time pattern
-        if (IsDateTimePattern(clean))
+        if (hasElapsedUnit || IsDateTimePattern(chars))
         {
             section.IsDateTime = true;
             return section;
         }
 
-        // Numeric pattern
-        section.IsPercentage = clean.Contains('%');
-
-        // Check scaling commas immediately following digit placeholders
-        int lastDigit = -1;
-        for (int i = 0; i < clean.Length; i++)
-        {
-            if (clean[i] is '0' or '#' or '?')
-                lastDigit = i;
-        }
-
-        int scaling = 0;
-        if (lastDigit >= 0)
-        {
-            int commaIdx = lastDigit + 1;
-            while (commaIdx < clean.Length && clean[commaIdx] == ',')
-            {
-                scaling++;
-                commaIdx++;
-            }
-            if (scaling > 0)
-            {
-                clean = clean[..(lastDigit + 1)] + clean[commaIdx..];
-            }
-        }
-        section.ScalingCommas = scaling;
-
-        // Scientific notation
-        if (clean.Contains("E+", StringComparison.OrdinalIgnoreCase) || clean.Contains("E-", StringComparison.OrdinalIgnoreCase))
-        {
-            section.HasScientific = true;
-        }
-
-        // Decimal and Integer parts
-        int dotIdx = clean.IndexOf('.');
-        string intPart = dotIdx >= 0 ? clean[..dotIdx] : clean;
-        string decPart = dotIdx >= 0 ? clean[(dotIdx + 1)..] : string.Empty;
-
-        section.HasThousandsGrouping = intPart.Contains(',');
-        section.MinIntDigits = intPart.Count(c => c == '0');
-
-        int minDec = 0;
-        int maxDec = 0;
-        foreach (char ch in decPart)
-        {
-            if (ch == '0') { minDec++; maxDec++; }
-            else if (ch is '#' or '?') { maxDec++; }
-            else if (ch is 'e' or 'E' or '%' or '"' or ' ' or ')' or ']') break;
-        }
-        section.MinDecDigits = minDec;
-        section.MaxDecDigits = maxDec;
-
-        // Prefix and Suffix literals
-        ExtractPrefixAndSuffix(clean, section);
-
+        ReadNumericPattern(chars, section);
         return section;
     }
 
-    private static void ExtractPrefixAndSuffix(string clean, FormatSection section)
+    /// <summary>
+    /// Takes the tags off a section: its color, its condition, and the currency and language of
+    /// <c>[$€-407]</c>, whose symbol stays in its place as quoted text. Any other tag stays as it is.
+    /// </summary>
+    private static string ReadTags(string raw, FormatSection section)
     {
-        int firstDigit = -1;
-        int lastDigit = -1;
-
-        for (int i = 0; i < clean.Length; i++)
+        var sb = new StringBuilder();
+        int i = 0;
+        while (i < raw.Length)
         {
-            char c = clean[i];
-            if (c is '0' or '#' or '?')
+            int end = raw[i] switch
             {
-                if (firstDigit == -1) firstDigit = i;
-                lastDigit = i;
-            }
-        }
+                '"' => raw.IndexOf('"', i + 1),
+                '\\' or '_' or '*' => Math.Min(i + 1, raw.Length - 1),
+                '[' => raw.IndexOf(']', i + 1),
+                _ => i,
+            };
+            if (end < 0)
+                return sb.Append(raw, i, raw.Length - i).ToString();
 
-        if (firstDigit >= 0)
-        {
-            section.Prefix = CleanLiteralString(clean[..firstDigit]);
-            if (lastDigit + 1 < clean.Length)
+            if (raw[i] == '[' && raw[(i + 1)..end].Trim() is var tag && ElapsedUnit(tag) == DtTokenType.Literal)
             {
-                string rawSuffix = clean[(lastDigit + 1)..];
-                if (rawSuffix.StartsWith('.'))
+                bool taken = true;
+                if (TryParseColor(tag, out var color))
                 {
-                    int endDec = 1;
-                    while (endDec < rawSuffix.Length && rawSuffix[endDec] is '0' or '#' or '?')
-                        endDec++;
-                    rawSuffix = rawSuffix[endDec..];
+                    section.Color = color;
                 }
-                section.Suffix = CleanLiteralString(rawSuffix);
+                else if (TryParseCondition(tag, out var op, out var thresh))
+                {
+                    section.ConditionOperator = op;
+                    section.ConditionValue = thresh;
+                }
+                else if (tag.StartsWith('$'))
+                {
+                    int dash = tag.IndexOf('-');
+                    string symbol = (dash >= 0 ? tag[1..dash] : tag[1..]).Replace("\"", string.Empty);
+                    if (symbol.Length > 0)
+                    {
+                        section.CurrencySymbol = symbol;
+                        sb.Append('"').Append(symbol).Append('"');
+                    }
+                    if (dash >= 0)
+                        section.NameCulture = CultureOf(tag[(dash + 1)..]) ?? section.NameCulture;
+                }
+                else
+                {
+                    taken = false;
+                }
+
+                if (taken)
+                {
+                    i = end + 1;
+                    // Space after a tag that shows nothing, at the start, is no part of the format.
+                    while (sb.Length == 0 && i < raw.Length && char.IsWhiteSpace(raw[i]))
+                        i++;
+                    continue;
+                }
+            }
+
+            sb.Append(raw, i, end - i + 1);
+            i = end + 1;
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// The culture a tag states, as a hexadecimal language identifier (<c>407</c>, whose upper half
+    /// may state a calendar and digits) or a name (<c>de-DE</c>). Null for the system's own formats
+    /// (<c>F800</c>, <c>F400</c>) and for a language .NET does not know here.
+    /// </summary>
+    private static CultureInfo? CultureOf(string language)
+    {
+        int comma = language.IndexOf(',');
+        if (comma >= 0)
+            language = language[..comma];
+
+        try
+        {
+            if (uint.TryParse(language, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint identifier))
+            {
+                int lcid = (int)(identifier & 0xFFFF);
+                return lcid is 0 or 0x0400 or 0x0800 or 0x1000 or 0xF400 or 0xF800 ? null : CultureInfo.GetCultureInfo(lcid);
+            }
+            return language.Contains('-') ? CultureInfo.GetCultureInfo(language, predefinedOnly: true) : null;
+        }
+        catch (ArgumentException)
+        {
+            // CultureNotFoundException is one: no such language, or no cultures at all.
+            return null;
+        }
+    }
+
+    /// <summary>Tells the symbols of a section from its quoted, escaped and padding text, without its tags.</summary>
+    private static List<PatternChar> Scan(string pattern, out bool hasElapsedUnit)
+    {
+        var chars = new List<PatternChar>(pattern.Length);
+        hasElapsedUnit = false;
+        int i = 0;
+        while (i < pattern.Length)
+        {
+            char ch = pattern[i];
+            if (ch == '"')
+            {
+                for (i++; i < pattern.Length && pattern[i] != '"'; i++)
+                    chars.Add(new PatternChar(pattern[i], true));
+                i++;
+            }
+            else if (ch == '\\' && i + 1 < pattern.Length)
+            {
+                chars.Add(new PatternChar(pattern[i + 1], true));
+                i += 2;
+            }
+            else if (ch == '_')
+            {
+                chars.Add(new PatternChar(' ', true));
+                i += 2;
+            }
+            else if (ch == '*')
+            {
+                i += 2;
+            }
+            else if (ch == '[' && pattern.IndexOf(']', i + 1) is var end and >= 0)
+            {
+                hasElapsedUnit |= ElapsedUnit(pattern.AsSpan(i + 1, end - i - 1).Trim()) != DtTokenType.Literal;
+                i = end + 1;
+            }
+            else
+            {
+                chars.Add(new PatternChar(ch, false));
+                i++;
             }
         }
-        else
+        return chars;
+    }
+
+    private static bool IsDateTimePattern(List<PatternChar> chars) =>
+        chars.Any(c => !c.IsLiteral && c.Value is ('y' or 'Y' or 'd' or 'D' or 'h' or 'H' or 's' or 'S')) ||
+        (chars.Any(c => c.Is('m') || c.Is('M')) && !chars.Any(c => c.Is('#') || c.Is('0')));
+
+    private static void ReadNumericPattern(List<PatternChar> chars, FormatSection section)
+    {
+        section.IsPercentage = chars.Any(c => c.Is('%'));
+
+        int first = chars.FindIndex(c => c.IsDigit);
+        if (first < 0)
         {
-            section.Prefix = CleanLiteralString(clean);
+            section.MinIntDigits = 0;
+            section.Prefix = TextOf(chars, 0, chars.Count);
+            return;
         }
 
-        if (section.CurrencySymbol != null && !section.Prefix.Contains(section.CurrencySymbol))
-            section.Prefix = section.CurrencySymbol + section.Prefix;
+        int last = chars.FindLastIndex(c => c.IsDigit);
+        int slash = chars.FindIndex(first, c => c.Is('/'));
+        if (slash > 0 && ReadFraction(chars, first, slash, section) is int fractionEnd)
+        {
+            section.Prefix = TextOf(chars, 0, first);
+            section.Suffix = TextOf(chars, fractionEnd, chars.Count);
+            return;
+        }
+
+        int suffix = last + 1;
+        while (suffix < chars.Count && chars[suffix].Is(','))
+        {
+            section.ScalingCommas++;
+            suffix++;
+        }
+
+        for (int i = 0; i + 1 < chars.Count; i++)
+        {
+            if ((chars[i].Is('E') || chars[i].Is('e')) && (chars[i + 1].Is('+') || chars[i + 1].Is('-')))
+                section.HasScientific = true;
+        }
+
+        int dot = chars.FindIndex(c => c.Is('.'));
+        int wholeEnd = dot >= 0 ? dot : last + 1;
+        for (int i = first; i < wholeEnd && i <= last; i++)
+        {
+            section.HasThousandsGrouping |= chars[i].Is(',');
+        }
+        section.MinIntDigits = chars.Take(wholeEnd).Count(c => c.Is('0'));
+
+        for (int i = dot + 1; dot >= 0 && i < chars.Count && chars[i].IsDigit; i++)
+        {
+            section.MaxDecDigits++;
+            if (chars[i].Is('0'))
+                section.MinDecDigits++;
+        }
+
+        section.Prefix = TextOf(chars, 0, dot >= 0 && dot < first ? dot : first);
+        section.Suffix = TextOf(chars, suffix < chars.Count && chars[suffix].Is('.') ? suffix + 1 : suffix, chars.Count);
+    }
+
+    /// <summary>Reads <c># ?/?</c> or <c># ?/8</c>, and answers where it ends; null if the slash makes no fraction.</summary>
+    private static int? ReadFraction(List<PatternChar> chars, int first, int slash, FormatSection section)
+    {
+        int numerator = slash;
+        while (numerator > first && chars[numerator - 1].IsDigit)
+            numerator--;
+
+        int end = slash + 1;
+        while (end < chars.Count && !chars[end].IsLiteral && (chars[end].IsDigit || char.IsAsciiDigit(chars[end].Value)))
+            end++;
+        if (numerator == slash || end == slash + 1)
+            return null;
+
+        string denominator = TextOf(chars, slash + 1, end);
+        int stated = 0;
+        if (denominator.Any(c => c is >= '1' and <= '9') &&
+            !int.TryParse(denominator.Replace("#", "").Replace("?", ""), NumberStyles.None, CultureInfo.InvariantCulture, out stated))
+            return null;
+
+        int wholeEnd = numerator;
+        while (wholeEnd > first && !chars[wholeEnd - 1].IsDigit)
+            wholeEnd--;
+
+        bool hasWhole = wholeEnd > first;
+        section.MinIntDigits = hasWhole ? chars.Take(wholeEnd).Count(c => c.Is('0')) : 0;
+        section.HasThousandsGrouping = hasWhole && chars.Take(wholeEnd).Any(c => c.Is(','));
+        section.Fraction = new FractionPattern(hasWhole, TextOf(chars, wholeEnd, numerator), stated,
+            (int)Math.Pow(10, Math.Min(denominator.Length, 4)) - 1);
+        return end;
+    }
+
+    private static string TextOf(List<PatternChar> chars, int start, int end)
+    {
+        var sb = new StringBuilder();
+        for (int i = start; i < end; i++)
+        {
+            if (!chars[i].Is(','))
+                sb.Append(chars[i].Value);
+        }
+        return sb.ToString();
     }
 
     private static string CleanLiteralString(string raw, string? textValue = null)
@@ -1224,24 +1428,6 @@ public static class CellNumberFormatter
             sb.Append(textValue);
 
         return sb.ToString();
-    }
-
-    private static bool IsDateTimePattern(string pattern)
-    {
-        string unquoted = Regex.Replace(pattern, "\"[^\"]*\"", "");
-        bool hasElapsedUnit = false;
-        unquoted = Regex.Replace(unquoted, @"\[([^\]]*)\]", match =>
-        {
-            int slash = match.Index - 1;
-            while (slash >= 0 && unquoted[slash] == '\\')
-                slash--;
-            bool escaped = (match.Index - 1 - slash) % 2 != 0;
-            if (!escaped && ElapsedUnit(match.Groups[1].ValueSpan.Trim()) != DtTokenType.Literal)
-                hasElapsedUnit = true;
-            return "";
-        });
-        return hasElapsedUnit || unquoted.Any(c => c is 'y' or 'Y' or 'd' or 'D' or 'h' or 'H' or 's' or 'S') ||
-               (unquoted.Contains('m', StringComparison.OrdinalIgnoreCase) && !unquoted.Contains('#') && !unquoted.Contains('0'));
     }
 
     private static bool TryParseCondition(string tag, out ConditionOp op, out double thresh)

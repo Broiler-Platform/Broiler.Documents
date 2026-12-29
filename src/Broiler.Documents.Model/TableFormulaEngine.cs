@@ -134,8 +134,7 @@ public readonly record struct CellValue : IEquatable<CellValue>
                 result = 0.0;
                 return true;
             case CellValueType.Text:
-                if ((double.TryParse(Text, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out result) ||
-                    double.TryParse(Text, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.CurrentCulture, out result)) &&
+                if (CellNumberText.TryParse(Text ?? string.Empty, CultureInfo.InvariantCulture, CultureInfo.CurrentCulture, out result) &&
                     double.IsFinite(result))
                 {
                     return true;
@@ -198,17 +197,14 @@ public readonly record struct CellValue : IEquatable<CellValue>
         if (string.Equals(trimmed, "FALSE", StringComparison.OrdinalIgnoreCase))
             return False;
 
-        if (trimmed.EndsWith('%') && double.TryParse(trimmed[..^1].Trim(), NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out double percentVal))
+        if (trimmed.EndsWith('%') && CellNumberText.TryParse(trimmed[..^1].Trim(), CultureInfo.InvariantCulture, CultureInfo.CurrentCulture, out double percentVal))
             return FromNumber(percentVal / 100.0);
 
-        if (trimmed.StartsWith('$') && double.TryParse(trimmed[1..].Trim(), NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out double currencyVal))
+        if (trimmed.StartsWith('$') && CellNumberText.TryParse(trimmed[1..].Trim(), CultureInfo.InvariantCulture, CultureInfo.CurrentCulture, out double currencyVal))
             return FromNumber(currencyVal);
 
-        if (double.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out double num))
+        if (CellNumberText.TryParse(trimmed, CultureInfo.InvariantCulture, CultureInfo.CurrentCulture, out double num))
             return FromNumber(num);
-
-        if (double.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.CurrentCulture, out double numLocal))
-            return FromNumber(numLocal);
 
         return FromText(raw);
     }
