@@ -163,7 +163,7 @@ public sealed class DocumentSection(
     }
 
     /// <summary>This section over other paragraphs.</summary>
-    private DocumentSection WithRange(int index, int count)
+    internal DocumentSection WithRange(int index, int count)
     {
         var copy = (DocumentSection)MemberwiseClone();
         copy.ParagraphIndex = Math.Max(0, index);

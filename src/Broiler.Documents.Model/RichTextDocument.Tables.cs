@@ -76,8 +76,7 @@ public sealed partial class RichTextDocument
 
         var sources = new List<int?>();
         DocumentTable updated = table.InsertRow(atIndex, row, paragraphsPerCell, sources);
-        int insertedAt = table.ParagraphIndex + Math.Max(0, sources.IndexOf(null));
-        return WithEditedTable(table, tableIndex, updated, sources, paragraphFactory, insertedAt);
+        return WithEditedTable(table, tableIndex, updated, sources, paragraphFactory);
     }
 
     /// <summary>
@@ -88,90 +87,19 @@ public sealed partial class RichTextDocument
     {
         ArgumentNullException.ThrowIfNull(table);
         int tableIndex = IndexOfTable(table);
-        if (tableIndex < 0 || atIndex < 0 || atIndex >= table.Rows.Count)
+        if (tableIndex < 0 || table.ParagraphEnd > _paragraphs.Length)
             return this;
 
-        int start = table.ParagraphIndex;
-        if (start > _paragraphs.Length - table.ParagraphCount)
-            return this;
+        var sources = new List<int?>();
+        DocumentTable? updated = table.DeleteRow(atIndex, sources);
+        if (updated is null)
+            return ReplaceRange(table.ParagraphIndex, table.ParagraphCount, []);
 
-        var paragraphSources = new List<int?>();
-        DocumentTable? updatedTable = table.DeleteRow(atIndex, paragraphSources);
-        var destinations = new int[table.ParagraphCount];
-        Array.Fill(destinations, -1);
-
-        int remaining = paragraphSources.Count;
-        var paragraphs = new List<RichTextParagraph>(_paragraphs.Length - table.ParagraphCount + remaining);
-        paragraphs.AddRange(_paragraphs.AsSpan(0, start));
-        foreach (int source in paragraphSources.OfType<int>())
-        {
-            int offset = source - start;
-            if ((uint)offset >= (uint)destinations.Length || destinations[offset] >= 0)
-                return this;
-            destinations[offset] = paragraphs.Count;
-            paragraphs.Add(_paragraphs[source]);
-        }
-        paragraphs.AddRange(_paragraphs.AsSpan(table.ParagraphEnd));
-
-        // Removing old paragraphs preserves each section's range. A promoted
-        // cell can reorder survivors within a section, but must keep its section.
-        if (Sections.Count > 0)
-        {
-            int kept = 0;
-            for (int i = 0; i < destinations.Length; i++)
-            {
-                if (destinations[i] < 0)
-                    continue;
-                int original = start + i;
-                int placed = paragraphSources[kept++]!.Value;
-                if (placed != original &&
-                    !ReferenceEquals(DocumentSection.Containing(Sections, original), DocumentSection.Containing(Sections, placed)))
-                {
-                    return this;
-                }
-            }
-        }
-
-        var sections = new List<DocumentSection>(Sections);
-        for (int i = destinations.Length - 1; i >= 0; i--)
-        {
-            if (destinations[i] >= 0)
-                continue;
-
-            int end = i + 1;
-            while (i >= 0 && destinations[i] < 0)
-                i--;
-            int first = i + 1;
-            for (int j = sections.Count - 1; j >= 0; j--)
-            {
-                if (sections[j].Shifted(start + first, end - first, 0) is DocumentSection section)
-                    sections[j] = section;
-                else
-                    sections.RemoveAt(j);
-            }
-            i++;
-        }
-
-        int totalRemoved = table.ParagraphCount - remaining;
-        var tables = new List<DocumentTable>(Tables.Count);
-        for (int i = 0; i < Tables.Count; i++)
-        {
-            if (i == tableIndex)
-            {
-                if (updatedTable is not null)
-                    tables.Add(updatedTable);
-            }
-            else
-            {
-                tables.Add(Tables[i].ParagraphIndex >= table.ParagraphEnd ? Tables[i].ShiftedBy(-totalRemoved) : Tables[i]);
-            }
-        }
-
-        return Copy(
-            paragraphs: [.. paragraphs],
-            shapes: RemapTableShapes(table, destinations, paragraphs.Count),
-            tables: tables,
-            sections: sections);
+        // A merge that starts in the row goes on from the next one, which can put
+        // its text after that of cells it stood before.
+        return ReferenceEquals(updated, table) || !KeepsSections(table, sources)
+            ? this
+            : WithEditedTable(table, tableIndex, updated, sources);
     }
 
     /// <summary>
@@ -241,29 +169,10 @@ public sealed partial class RichTextDocument
 
         var sources = new List<int?>();
         DocumentTable updated = table.MergeCells(startRow, startColumn, rowSpan, columnSpan, sources);
-        if (ReferenceEquals(updated, table))
-            return this;
-
-        int start = table.ParagraphIndex;
-        if (sources.Count != table.ParagraphCount || start > _paragraphs.Length - sources.Count)
-            return this;
-
-        // Each paragraph of the table is there once, and none crosses into another
-        // section, which covers a contiguous range: its properties would change.
-        var seen = new HashSet<int>();
-        for (int i = 0; i < sources.Count; i++)
-        {
-            int source = sources[i]!.Value;
-            int destination = start + i;
-            if (!table.Covers(source) || !seen.Add(source) ||
-                (source != destination && Sections.Count > 0 &&
-                 !ReferenceEquals(DocumentSection.Containing(Sections, source), DocumentSection.Containing(Sections, destination))))
-            {
-                return this;
-            }
-        }
-
-        return WithEditedTable(table, tableIndex, updated, sources);
+        return ReferenceEquals(updated, table) || table.ParagraphEnd > _paragraphs.Length ||
+            sources.Count != table.ParagraphCount || !KeepsSections(table, sources)
+                ? this
+                : WithEditedTable(table, tableIndex, updated, sources);
     }
 
     /// <summary>
@@ -296,18 +205,22 @@ public sealed partial class RichTextDocument
     /// </param>
     /// <param name="create">Makes the new paragraphs, counted from zero; they are empty without it.</param>
     private RichTextDocument WithEditedTable(DocumentTable table, int tableIndex, DocumentTable edited, List<int?> sources,
-        Func<int, RichTextParagraph>? create = null, int? from = null)
+        Func<int, RichTextParagraph>? create = null)
     {
         int change = edited.ParagraphCount - table.ParagraphCount;
         var paragraphs = new List<RichTextParagraph>(_paragraphs.Length + Math.Max(0, change));
-        int[]? destinations = TableShapeDestinations(table);
-        int created = 0;
         paragraphs.AddRange(_paragraphs.AsSpan(0, table.ParagraphIndex));
+
+        // Where each paragraph the table held is now, or -1 for one that is gone.
+        var destinations = new int[table.ParagraphCount];
+        Array.Fill(destinations, -1);
+        int created = 0;
         foreach (int? source in sources)
         {
             if (source is int index && index < _paragraphs.Length)
             {
-                RememberTableParagraph(table, destinations, index, paragraphs.Count);
+                if (table.Covers(index))
+                    destinations[index - table.ParagraphIndex] = paragraphs.Count;
                 paragraphs.Add(_paragraphs[index]);
             }
             else
@@ -320,63 +233,83 @@ public sealed partial class RichTextDocument
         if (paragraphs.Count == 0)
             paragraphs.Add(RichTextParagraph.Empty);
 
-        int end = from ?? table.ParagraphEnd;
-        (int removed, int inserted) = (Math.Max(0, -change), Math.Max(0, change));
-        RangeAffinity affinity = removed > 0 ? RangeAffinity.Default : RangeAffinity.ShiftAtStart;
         return Copy(
             paragraphs: [.. paragraphs],
-            shapes: RemapTableShapes(table, destinations, paragraphs.Count),
+            shapes: ShapesAfter(table, destinations, change, paragraphs.Count),
             tables: [.. Tables.Select((other, i) => i == tableIndex ? edited
-                : other.ParagraphIndex >= end ? other.Shifted(end, removed, inserted, affinity) : other).OfType<DocumentTable>()],
-            sections: [.. Sections.Select(section => section.ParagraphIndex >= end
-                ? section.Shifted(end, removed, inserted, affinity) : section).OfType<DocumentSection>()]);
+                : other.ParagraphIndex >= table.ParagraphEnd ? other.ShiftedBy(change) : other)],
+            sections: SectionsAfter(table, destinations, change));
     }
 
-    private int[]? TableShapeDestinations(DocumentTable table)
+    /// <summary>
+    /// True when an edit keeps every paragraph of a table in its section, and none
+    /// twice. A section covers a contiguous range, so a paragraph put past its end
+    /// would take on the properties of the next one.
+    /// </summary>
+    private bool KeepsSections(DocumentTable table, List<int?> sources)
     {
-        if (!Shapes.Any(shape => !shape.IsPageAnchored))
-            return null;
-
-        var destinations = new int[table.ParagraphCount];
-        Array.Fill(destinations, -1);
-        return destinations;
-    }
-
-    private static void RememberTableParagraph(DocumentTable table, int[]? destinations, int source, int destination)
-    {
-        int offset = source - table.ParagraphIndex;
-        if (destinations is not null && (uint)offset < (uint)destinations.Length)
-            destinations[offset] = destination;
-    }
-
-    private IReadOnlyList<DocumentShape> RemapTableShapes(DocumentTable table, int[]? destinations, int paragraphCount)
-    {
-        if (destinations is null)
-            return Shapes;
-
-        int delta = paragraphCount - _paragraphs.Length;
-        int nextSurvivor = table.ParagraphEnd + delta;
-        for (int i = destinations.Length - 1; i >= 0; i--)
+        List<int> kept = [.. sources.OfType<int>()];
+        List<int> inOrder = [.. kept.Order()];
+        for (int i = 0; i < kept.Count; i++)
         {
-            if (destinations[i] < 0)
-                destinations[i] = nextSurvivor;
-            else
-                nextSurvivor = destinations[i];
+            if (!table.Covers(kept[i]) || (i > 0 && inOrder[i] == inOrder[i - 1]) ||
+                (kept[i] != inOrder[i] && !ReferenceEquals(DocumentSection.Containing(Sections, kept[i]),
+                    DocumentSection.Containing(Sections, inOrder[i]))))
+                return false;
         }
 
-        var shapes = new List<DocumentShape>(Shapes.Count);
-        foreach (DocumentShape shape in Shapes)
+        return true;
+    }
+
+    /// <summary>
+    /// The sections after an edit of <paramref name="table"/>. One around the table
+    /// grows and shrinks with it and one after it moves along. One with an end in the
+    /// table - a section of a cell's text - stays around the paragraphs it had.
+    /// </summary>
+    private List<DocumentSection> SectionsAfter(DocumentTable table, int[] destinations, int change)
+    {
+        // A section may claim more paragraphs than the document has, even int.MaxValue.
+        int Moved(int boundary) => (int)Math.Min((long)boundary + change, int.MaxValue);
+
+        int first = table.ParagraphIndex;
+        int past = table.ParagraphEnd;
+        var sections = new List<DocumentSection>(Sections.Count);
+        foreach (DocumentSection section in Sections)
+        {
+            if (section.ParagraphEnd <= first || section.ParagraphIndex >= past)
+            {
+                sections.Add(section.ParagraphIndex >= past ? section.ShiftedBy(change) : section);
+                continue;
+            }
+
+            int from = Math.Max(section.ParagraphIndex, first);
+            int to = Math.Min(section.ParagraphEnd, past);
+            List<int> held = [.. destinations[(from - first)..(to - first)].Where(at => at >= 0)];
+            int start = section.ParagraphIndex <= first ? section.ParagraphIndex : held.Count > 0 ? held.Min() : past + change;
+            int end = section.ParagraphEnd >= past ? Moved(section.ParagraphEnd) : held.Count > 0 ? held.Max() + 1 : first;
+            if (end > start)
+                sections.Add(section.WithRange(start, end - start));
+        }
+
+        return sections;
+    }
+
+    /// <summary>
+    /// The shapes after an edit of <paramref name="table"/>: on the paragraphs they
+    /// were on, or where one is gone on the next that is left.
+    /// </summary>
+    private IReadOnlyList<DocumentShape> ShapesAfter(DocumentTable table, int[] destinations, int change, int paragraphCount) =>
+        MapItems(Shapes, shape =>
         {
             int anchor = shape.ParagraphIndex;
-            if (!shape.IsPageAnchored && anchor >= table.ParagraphIndex)
-            {
-                anchor = anchor < table.ParagraphEnd ? destinations[anchor - table.ParagraphIndex] : anchor + delta;
-                anchor = Math.Min(anchor, Math.Max(0, paragraphCount - 1));
-            }
-            shapes.Add(anchor == shape.ParagraphIndex ? shape : shape.WithParagraphIndex(anchor));
-        }
-        return shapes;
-    }
+            if (shape.IsPageAnchored || anchor < table.ParagraphIndex)
+                return shape;
+
+            int kept = table.Covers(anchor) ? Array.FindIndex(destinations, anchor - table.ParagraphIndex, at => at >= 0) : -1;
+            long moved = kept >= 0 ? destinations[kept] : (long)Math.Max(anchor, table.ParagraphEnd) + change;
+            anchor = (int)Math.Min(moved, paragraphCount - 1);
+            return anchor == shape.ParagraphIndex ? shape : shape.WithParagraphIndex(anchor);
+        });
 
     /// <summary>
     /// Evaluates all formulas in <paramref name="table"/>, updating the document paragraphs with evaluated

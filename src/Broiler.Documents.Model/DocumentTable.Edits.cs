@@ -34,26 +34,36 @@ public sealed partial class DocumentTable
     /// </summary>
     internal (int Start, int Count, int Destination) RowMove(int fromIndex, int toIndex)
     {
-        (int start, int end) = ParagraphsOf(Rows[fromIndex]) ?? (0, 0);
-        (int Start, int End)? target = ParagraphsOf(Rows[toIndex]);
-        return (start, end - start, toIndex < fromIndex ? target?.Start ?? ParagraphIndex : target?.End ?? ParagraphEnd);
+        (int start, int end) = ParagraphsOf(fromIndex);
+        (int targetStart, int targetEnd) = ParagraphsOf(toIndex);
+        return (start, end - start, toIndex < fromIndex ? targetStart : targetEnd);
     }
 
-    /// <summary>The paragraphs of a row's own cells, or null when they hold none.</summary>
-    private static (int Start, int End)? ParagraphsOf(TableRow row)
+    /// <summary>
+    /// The paragraphs of the cells that start in a row. A row that merges from above
+    /// cover from side to side has none: its range is empty, where the text of the
+    /// rows above it ends.
+    /// </summary>
+    private (int Start, int End) ParagraphsOf(int row)
     {
-        int start = int.MaxValue;
-        int end = -1;
-        foreach (TableCell cell in row.Cells)
+        for (int r = row; r >= 0; r--)
         {
-            if (!cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
+            int start = int.MaxValue;
+            int end = -1;
+            foreach (TableCell cell in Rows[r].Cells)
             {
-                start = Math.Min(start, cell.ParagraphIndex);
-                end = Math.Max(end, cell.ParagraphEnd);
+                if (!cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
+                {
+                    start = Math.Min(start, cell.ParagraphIndex);
+                    end = Math.Max(end, cell.ParagraphEnd);
+                }
             }
+
+            if (end > start)
+                return (r == row ? start : end, end);
         }
 
-        return end > start ? (start, end) : null;
+        return (ParagraphIndex, ParagraphIndex);
     }
 
     /// <summary>
@@ -65,10 +75,7 @@ public sealed partial class DocumentTable
     internal DocumentTable InsertRow(int atIndex, TableRow? row, int paragraphsPerCell, List<int?>? sources)
     {
         int target = Math.Clamp(atIndex, 0, Rows.Count);
-        int insertAt = target == 0 ? ParagraphIndex
-            : target == Rows.Count ? ParagraphEnd
-            : Rows[target].Cells.Where(cell => !cell.IsRowSpanContinuation).Select(cell => cell.ParagraphIndex)
-                .DefaultIfEmpty(ParagraphIndex).Min();
+        int insertAt = target == 0 ? ParagraphIndex : target == Rows.Count ? ParagraphEnd : ParagraphsOf(target).Start;
 
         IReadOnlyList<TableCell> given = row?.Cells ?? [.. Enumerable.Range(0, Rows.Count == 0 ? Math.Max(1, ColumnWidths.Count) : EditedColumnCount)
             .Select(column => new TableCell(0, paragraphsPerCell, column))];
