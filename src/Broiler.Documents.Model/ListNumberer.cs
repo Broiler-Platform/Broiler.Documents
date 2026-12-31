@@ -40,21 +40,24 @@ public sealed class ListNumberer
     private const string Bullets = "•◦▪";
     private const int MaxLabelCharacters = 1024;
 
-    private sealed class CounterState(ListDefinition starts)
-    {
-        public int?[] Values { get; } = new int?[ListDefinition.MaxLevels];
-        public ListDefinition Starts { get; set; } = starts;
-    }
-    private readonly Dictionary<ListDefinition, CounterState> _counters;
+    /// <summary>
+    /// Where a group of lists stands: the number of each level, and the list the
+    /// levels count from. It is replaced, never changed, so snapshots share it.
+    /// </summary>
+    private readonly record struct Counters(int?[] Values, ListDefinition Starts);
+
+    private readonly Dictionary<ListDefinition, Counters> _counters;
+
+    // The lists that count in another list's counters and have had an item.
     private readonly HashSet<ListDefinition> _started;
     private readonly SortedList<int, int> _legacy = [];
 
     public ListNumberer()
-        : this(new Dictionary<ListDefinition, CounterState>(ReferenceEqualityComparer.Instance), new(ReferenceEqualityComparer.Instance))
+        : this(new(ReferenceEqualityComparer.Instance), new(ReferenceEqualityComparer.Instance))
     {
     }
 
-    private ListNumberer(Dictionary<ListDefinition, CounterState> counters, HashSet<ListDefinition> started)
+    private ListNumberer(Dictionary<ListDefinition, Counters> counters, HashSet<ListDefinition> started)
     {
         _counters = counters;
         _started = started;
@@ -70,19 +73,11 @@ public sealed class ListNumberer
     /// <summary>An independent copy for measuring ahead without consuming list labels.</summary>
     public ListNumberer Snapshot()
     {
-        var counters = new Dictionary<ListDefinition, CounterState>(ReferenceEqualityComparer.Instance);
-        foreach (var entry in _counters)
-        {
-            var state = new CounterState(entry.Value.Starts);
-            entry.Value.Values.CopyTo(state.Values, 0);
-            counters.Add(entry.Key, state);
-        }
-        var copy = new ListNumberer(counters, new HashSet<ListDefinition>(_started, ReferenceEqualityComparer.Instance));
+        var copy = new ListNumberer(new(_counters, _counters.Comparer), new(_started, _started.Comparer));
         foreach (var entry in _legacy)
             copy._legacy.Add(entry.Key, entry.Value);
         return copy;
     }
-
 
     /// <summary>
     /// Counts <paramref name="style"/>'s paragraph and returns its label, or null
@@ -94,27 +89,28 @@ public sealed class ListNumberer
     /// <summary>Advances an explicit list and returns its label and ordinal.</summary>
     public string? Advance(ListReference list, out int ordinal)
     {
-        ListDefinition definition = list.Definition;
-        if (!_counters.TryGetValue(definition.CounterGroup, out CounterState? state))
+        ListDefinition definition = list.Definition, group = definition.CounterGroup, starts = group;
+        var counters = new int?[ListDefinition.MaxLevels];
+
+        // The first item of a list in another one's group starts the group's
+        // counters again, from the numbers its own levels start at.
+        if (!ReferenceEquals(definition, group) && _started.Add(definition))
         {
-            state = new CounterState(definition.CounterGroup);
-            _counters[definition.CounterGroup] = state;
+            starts = definition;
         }
-        int?[] counters = state.Values;
-        if (_started.Add(definition) && !ReferenceEquals(definition, definition.CounterGroup))
+        else if (_counters.TryGetValue(group, out Counters before))
         {
-            Array.Clear(counters);
-            state.Starts = definition;
+            before.Values.CopyTo(counters, 0);
+            starts = before.Starts;
         }
 
         int level = Math.Clamp(list.Level, 0, ListDefinition.MaxLevels - 1);
-        ListLevel style = definition.LevelAt(level);
-        counters[level] = list.RestartAt ?? (counters[level] is int value ? Increment(value) : state.Starts.LevelAt(level).Start);
+        counters[level] = list.RestartAt ?? (counters[level] is int value ? Increment(value) : starts.LevelAt(level).Start);
 
         // A level above this one that has had no item yet is taken to have had
         // its first, so the next item there is its second.
         for (int above = 0; above < level; above++)
-            counters[above] ??= state.Starts.LevelAt(above).Start;
+            counters[above] ??= starts.LevelAt(above).Start;
 
         for (int deeper = level + 1; deeper < ListDefinition.MaxLevels; deeper++)
         {
@@ -123,8 +119,9 @@ public sealed class ListNumberer
                 counters[deeper] = null;
         }
 
+        _counters[group] = new Counters(counters, starts);
         ordinal = counters[level]!.Value;
-        return Label(definition, level, counters, state.Starts);
+        return Label(definition, level, counters, starts);
     }
 
     /// <summary>The label of an item at <paramref name="level"/> with the counters as they stand.</summary>

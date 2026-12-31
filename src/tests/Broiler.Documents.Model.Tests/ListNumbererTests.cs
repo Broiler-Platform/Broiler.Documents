@@ -97,6 +97,21 @@ public sealed class ListNumbererTests
     }
 
     [Fact]
+    public void A_Snapshot_And_The_Numberer_It_Was_Taken_From_Count_Apart()
+    {
+        ListDefinition restart = Outline.WithLevel(0, Outline.LevelAt(0) with { Start = 7 }).WithSharedCounterRestart(Outline);
+        var numberer = new ListNumberer();
+        Assert.Equal("1", numberer.Advance(At(Outline, 0)));
+
+        // The restart is met first while looking ahead, and still restarts the
+        // numbering when the text gets there.
+        ListNumberer ahead = numberer.Snapshot();
+        Assert.Equal(["7", "8", "8.1"], Labels(ahead, At(restart, 0), At(Outline, 0), At(Outline, 1)));
+        Assert.Equal(["1.1", "2", "7"], Labels(numberer, At(Outline, 1), At(Outline, 0), At(restart, 0)));
+        Assert.Equal("8.2", ahead.Advance(At(Outline, 1)));
+    }
+
+    [Fact]
     public void A_Deeper_Level_Starts_Again_Under_Each_New_Item_Above_It()
     {
         var numberer = new ListNumberer();
