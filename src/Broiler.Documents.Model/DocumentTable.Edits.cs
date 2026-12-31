@@ -373,23 +373,31 @@ public sealed partial class DocumentTable
     private DocumentTable Reanchor(List<TableRow> rows, IReadOnlyList<double>? widths, Action<TableCell>? placing)
     {
         int next = ParagraphIndex;
-        for (int r = 0; r < rows.Count; r++)
+        Func<TableCell, TableCell> place = cell =>
         {
-            var cells = new List<TableCell>(rows[r].Cells.Count);
-            foreach (TableCell cell in rows[r].Cells.OrderBy(cell => cell.ColumnIndex))
-            {
-                placing?.Invoke(cell);
-                TableCell placed = cell.ShiftedBy(next - cell.ParagraphIndex);
-                if (cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
-                    placed = placed.Copy(paragraphCount: 0);
-                cells.Add(placed);
-                next += placed.ParagraphCount;
-            }
-
-            rows[r] = rows[r].WithCells(cells);
-        }
+            placing?.Invoke(cell);
+            TableCell placed = cell.ShiftedBy(next - cell.ParagraphIndex);
+            if (cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
+                placed = placed.Copy(paragraphCount: 0);
+            next += placed.ParagraphCount;
+            return placed;
+        };
+        for (int r = 0; r < rows.Count; r++)
+            rows[r] = rows[r].WithCells(RichTextDocument.MapItems(InColumnOrder(rows[r].Cells), place));
 
         return WithStructure(ParagraphIndex, next - ParagraphIndex, rows, widths);
+    }
+
+    // The cells of a row in column order, which is how they nearly always stand.
+    private static IReadOnlyList<TableCell> InColumnOrder(IReadOnlyList<TableCell> cells)
+    {
+        for (int i = 1; i < cells.Count; i++)
+        {
+            if (cells[i].ColumnIndex < cells[i - 1].ColumnIndex)
+                return [.. cells.OrderBy(cell => cell.ColumnIndex)];
+        }
+
+        return cells;
     }
 
     private static void AddParagraphs(List<int?> sources, TableCell cell, bool isNew = false)

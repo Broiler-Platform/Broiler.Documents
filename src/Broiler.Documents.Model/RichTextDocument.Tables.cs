@@ -208,34 +208,36 @@ public sealed partial class RichTextDocument
         Func<int, RichTextParagraph>? create = null)
     {
         int change = edited.ParagraphCount - table.ParagraphCount;
-        var paragraphs = new List<RichTextParagraph>(_paragraphs.Length + Math.Max(0, change));
-        paragraphs.AddRange(_paragraphs.AsSpan(0, table.ParagraphIndex));
+        int first = table.ParagraphIndex;
+        ReadOnlySpan<RichTextParagraph> following = _paragraphs.AsSpan(Math.Min(table.ParagraphEnd, _paragraphs.Length));
+        var paragraphs = new RichTextParagraph[first + sources.Count + following.Length];
+        _paragraphs.AsSpan(0, first).CopyTo(paragraphs);
+        following.CopyTo(paragraphs.AsSpan(first + sources.Count));
 
         // Where each paragraph the table held is now, or -1 for one that is gone.
         var destinations = new int[table.ParagraphCount];
         Array.Fill(destinations, -1);
         int created = 0;
-        foreach (int? source in sources)
+        for (int i = 0; i < sources.Count; i++)
         {
-            if (source is int index && index < _paragraphs.Length)
+            if (sources[i] is int source && source < _paragraphs.Length)
             {
-                if (table.Covers(index))
-                    destinations[index - table.ParagraphIndex] = paragraphs.Count;
-                paragraphs.Add(_paragraphs[index]);
+                if (table.Covers(source))
+                    destinations[source - first] = first + i;
+                paragraphs[first + i] = _paragraphs[source];
             }
             else
             {
-                paragraphs.Add((source is null ? create?.Invoke(created++) : null) ?? RichTextParagraph.Empty);
+                paragraphs[first + i] = (sources[i] is null ? create?.Invoke(created++) : null) ?? RichTextParagraph.Empty;
             }
         }
 
-        paragraphs.AddRange(_paragraphs.Skip(table.ParagraphEnd));
-        if (paragraphs.Count == 0)
-            paragraphs.Add(RichTextParagraph.Empty);
+        if (paragraphs.Length == 0)
+            paragraphs = [RichTextParagraph.Empty];
 
         return Copy(
-            paragraphs: [.. paragraphs],
-            shapes: ShapesAfter(table, destinations, change, paragraphs.Count),
+            paragraphs: paragraphs,
+            shapes: ShapesAfter(table, destinations, change, paragraphs.Length),
             tables: [.. Tables.Select((other, i) => i == tableIndex ? edited
                 : other.ParagraphIndex >= table.ParagraphEnd ? other.ShiftedBy(change) : other)],
             sections: SectionsAfter(table, destinations, change));
@@ -248,11 +250,26 @@ public sealed partial class RichTextDocument
     /// </summary>
     private bool KeepsSections(DocumentTable table, List<int?> sources)
     {
-        List<int> kept = [.. sources.OfType<int>()];
+        var kept = new List<int>(sources.Count);
+        bool rising = true;
+        foreach (int? source in sources)
+        {
+            if (source is not int index)
+                continue;
+            if (!table.Covers(index))
+                return false;
+            rising &= kept.Count == 0 || index > kept[^1];
+            kept.Add(index);
+        }
+
+        // Nothing an edit leaves in its order changes its section or comes twice.
+        if (rising)
+            return true;
+
         List<int> inOrder = [.. kept.Order()];
         for (int i = 0; i < kept.Count; i++)
         {
-            if (!table.Covers(kept[i]) || (i > 0 && inOrder[i] == inOrder[i - 1]) ||
+            if ((i > 0 && inOrder[i] == inOrder[i - 1]) ||
                 (kept[i] != inOrder[i] && !ReferenceEquals(DocumentSection.Containing(Sections, kept[i]),
                     DocumentSection.Containing(Sections, inOrder[i]))))
                 return false;
