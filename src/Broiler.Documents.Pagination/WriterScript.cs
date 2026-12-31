@@ -1,3 +1,4 @@
+using System;
 using System.Globalization;
 
 namespace Broiler.Documents.Pagination;
@@ -56,7 +57,7 @@ internal static class WriterScript
     }
 
     /// <summary>True when <paramref name="text"/> holds a character of an Asian block.</summary>
-    public static bool HasAsian(string text)
+    public static bool HasAsian(ReadOnlySpan<char> text)
     {
         foreach (char character in text)
         {

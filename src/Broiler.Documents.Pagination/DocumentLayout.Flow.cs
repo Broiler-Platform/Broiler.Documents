@@ -139,7 +139,7 @@ public sealed partial class DocumentLayout
             layout._lists = _listNumbers;
             _sectionNoteEnds = CollectedNoteEnds(document.Sections);
             _sectionNotes = CollectedNotes(visibleNotes, _sectionNoteEnds);
-            _footnotes = new PageFootnotes(layout, IsCollected);
+            _footnotes = new PageFootnotes(layout, visibleNotes.Length > 0, IsCollected);
         }
 
         /// <summary>Lays the body out on pages, with its notes and floating tables.</summary>

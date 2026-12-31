@@ -349,7 +349,7 @@ public sealed partial class DocumentLayout
         (int Paragraph, int Offset)? start = null;
         foreach (LayoutLine line in lines)
         {
-            if (line.ParagraphIndex < 0)
+            if (line.ParagraphIndex < 0 || line.ParagraphIndex > start?.Paragraph)
                 continue;
 
             int offset = line.Pieces.FirstOrDefault(piece => piece.SourceOffset >= 0)?.SourceOffset ?? 0;

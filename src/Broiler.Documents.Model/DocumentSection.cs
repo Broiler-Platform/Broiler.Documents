@@ -181,10 +181,10 @@ public sealed class DocumentSection(
     public static DocumentSection? Containing(IReadOnlyList<DocumentSection> sections, int paragraphIndex)
     {
         ArgumentNullException.ThrowIfNull(sections);
-        foreach (DocumentSection section in sections)
+        for (int i = 0; i < sections.Count; i++)
         {
-            if (section.Contains(paragraphIndex))
-                return section;
+            if (sections[i].Contains(paragraphIndex))
+                return sections[i];
         }
 
         return null;

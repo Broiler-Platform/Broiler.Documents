@@ -136,7 +136,7 @@ public static class ParagraphComposer
                 used += replacement.Advance;
             }
             var result = new ComposedParagraphLine<T>(line.AsReadOnly(), used, sourceStart?.Invoke(next));
-            line = [];
+            line = new List<T>(line.Count); // The next line holds about as much.
             used = 0;
             gaps.Clear();
             pending = 0;

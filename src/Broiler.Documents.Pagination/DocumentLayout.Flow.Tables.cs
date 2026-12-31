@@ -21,7 +21,10 @@ public sealed partial class DocumentLayout
         // have would stop the layout.
         private void PlaceTable(DocumentTable table)
         {
-            ListNumberer headerStart = _listNumbers.Snapshot();
+            // The header rows repeat at the top of every column the table continues
+            // into, numbered as they were at first.
+            int headerCount = HeaderRowCount(table);
+            ListNumberer? headerStart = headerCount > 0 ? _listNumbers.Snapshot() : null;
 
             // Space above a table, as above a paragraph, opens no page or
             // column: a table that starts one starts at its top, unless opening
@@ -34,7 +37,7 @@ public sealed partial class DocumentLayout
                 _y += table.SpacingBefore;
             List<RowBox> composedRows = _layout.ComposeTable(table, _document, _box, _box.ContentLeftPoints, _columns.Width);
             if (!_box.Continuous)
-                StackOversizedSpans(composedRows, table, HeaderRowCount(table), _contentBottom - _pageTop);
+                StackOversizedSpans(composedRows, table, headerCount, _contentBottom - _pageTop);
             _y = _floats.Below(_y, composedRows, Place(), out _tableAside);
             double totalTableHeight = composedRows.Sum(row => row.Height);
             if (table.KeepTogether && !_box.Continuous && totalTableHeight <= _contentBottom - _pageTop && _y + totalTableHeight > _contentBottom && ColumnHasContent())
@@ -48,11 +51,9 @@ public sealed partial class DocumentLayout
                 _regionUnbalanced = true;
             double followingOpening = KeepWithFollowing(table, totalTableHeight);
 
-            // The header rows repeat at the top of every column the table
-            // continues into. headerOnly says the column holds nothing else
-            // yet, so a row that does not fit beneath them is placed there
+            // headerOnly says the column holds nothing but the repeated header
+            // rows yet, so a row that does not fit beneath them is placed there
             // rather than sent on to a column that would repeat them again.
-            int headerCount = HeaderRowCount(table);
             int firstBodyGroup = Math.Min(composedRows.Count, headerCount + 1);
             bool keepInitialHeader = composedRows.Take(firstBodyGroup).Sum(row => row.Height) <= _contentBottom - _pageTop;
             bool headerOnly = false;
@@ -67,18 +68,21 @@ public sealed partial class DocumentLayout
                 if (inHeader || _truncated || _box.Continuous)
                     return;
 
-                ListNumberer saved = _layout._lists;
-                List<RowBox> repeated;
-                try
+                List<RowBox> repeated = [];
+                if (headerStart is not null)
                 {
-                    _layout._lists = headerStart.Snapshot();
-                    repeated = _layout.ComposeTable(
-                        new DocumentTable(table.ParagraphIndex, table.ParagraphCount, [.. table.Rows.Take(headerCount)],
-                            table.ColumnWidths, table.CellPadding, preferredWidth: table.PreferredWidth,
-                            widthPercent: table.WidthPercent, alignment: table.Alignment, leftIndent: table.LeftIndent),
-                        _document, _box, _box.ContentLeftPoints, _columns.Width);
+                    ListNumberer saved = _layout._lists;
+                    try
+                    {
+                        _layout._lists = headerStart.Snapshot();
+                        repeated = _layout.ComposeTable(
+                            new DocumentTable(table.ParagraphIndex, table.ParagraphCount, [.. table.Rows.Take(headerCount)],
+                                table.ColumnWidths, table.CellPadding, preferredWidth: table.PreferredWidth,
+                                widthPercent: table.WidthPercent, alignment: table.Alignment, leftIndent: table.LeftIndent),
+                            _document, _box, _box.ContentLeftPoints, _columns.Width);
+                    }
+                    finally { _layout._lists = saved; }
                 }
-                finally { _layout._lists = saved; }
 
                 double headerHeight = repeated.Sum(header => header.Height);
                 // Header rows that leave no room for the rows they head are not repeated.
@@ -121,10 +125,15 @@ public sealed partial class DocumentLayout
                 if (table.KeepTogether && totalTableHeight <= _contentBottom - _pageTop)
                     groupEnd = table.Rows.Count;
 
-                double groupHeight = composedRows.Skip(rowNumber - 1).Take(groupEnd - rowNumber + 1).Sum(item => item.Height);
-                double minRequired = composedRows.Skip(rowNumber - 1).Take(groupEnd - rowNumber).Sum(r => r.Height) +
-                    (composedRows[groupEnd - 1].CanSplit ? composedRows[groupEnd - 1].NestedPieces().FirstOrDefault().Bottom : composedRows[groupEnd - 1].Height);
-                double requiredToKeep = groupHeight <= _contentBottom - _pageTop ? groupHeight : minRequired;
+                // The rows, or where those are too tall for a page, all but the
+                // last and as much of that one as has to stand with them.
+                double requiredToKeep = composedRows.Skip(rowNumber - 1).Take(groupEnd - rowNumber + 1).Sum(item => item.Height);
+                if (requiredToKeep > _contentBottom - _pageTop)
+                {
+                    RowBox last = composedRows[groupEnd - 1];
+                    requiredToKeep = composedRows.Skip(rowNumber - 1).Take(groupEnd - rowNumber).Sum(r => r.Height) +
+                        (last.CanSplit ? last.NestedPieces().FirstOrDefault().Bottom : last.Height);
+                }
                 bool continuesBrokenKeepChain = rowNumber > 1 && table.Rows[rowNumber - 2].KeepWithNext &&
                     !composedRows[rowNumber - 1].Contents.Any(c => c.Cell is { RowSpan: > 1 });
 
