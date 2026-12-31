@@ -1,4 +1,3 @@
-using System;
 using Broiler.Graphics.Geometry;
 
 namespace Broiler.Documents.Pagination.Drawing;

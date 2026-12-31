@@ -6,44 +6,6 @@ using Broiler.Graphics.Imaging;
 
 namespace Broiler.Documents.Model;
 
-/// <summary>
-/// An image embedded in a document. The model has no separate inline-object
-/// shape, so an image lives on the <see cref="InlineStyle"/> of a run whose text
-/// is the single object replacement character <see cref="Placeholder"/>: the
-/// image occupies exactly one character position, which is what makes carets,
-/// selections, deletion, and paragraph splitting work on it without a second set
-/// of rules.
-/// </summary>
-/// <remarks>
-/// <para>
-/// Instances are compared by reference, so two runs carrying the same image
-/// object merge and two runs carrying equal bytes do not. That keeps a document
-/// that repeats one picture cheap without forcing a byte comparison into every
-/// run-normalization pass.
-/// </para>
-/// <para>
-/// <strong>The payload is a <see cref="BImageResource"/>.</strong> It may hold
-/// encoded bytes or decoded samples, and the difference is visible rather than
-/// hidden: a picture read from a DOCX part has bytes a writer can copy through
-/// untouched, and a picture recovered from inside a PDF has only pixels. Code
-/// that needs bytes asks for them and handles their absence.
-/// </para>
-/// <para>
-/// <strong>The <see cref="ResourceId"/> is not authorization.</strong> It names
-/// an entry in the conversion context that produced this image, and a writer
-/// checks that entry before emitting anything. An image whose id belongs to
-/// another conversion — pasted, merged, deserialized — finds no entry in the
-/// destination and its resource has to be decided on again.
-/// </para>
-/// <para>
-/// <strong>Dimensions are points, and null means auto.</strong> Never zero, never
-/// NaN, never infinite: a sentinel that is also a legal value is a bug waiting for
-/// a document that means it. Both null takes the resource's intrinsic pixels at
-/// 96 per inch; one null preserves the intrinsic aspect ratio; and a resource
-/// with no intrinsic size cannot resolve either, which is a reportable condition
-/// rather than a default.
-/// </para>
-/// </remarks>
 /// <summary>The shape a picture is shown in, when it is not shown as a rectangle.</summary>
 public enum ImageMask
 {
@@ -358,6 +320,44 @@ public sealed record ImagePresentation
         double.IsFinite(value) && value > 0 ? Math.Min(value, 1) : 0;
 }
 
+/// <summary>
+/// An image embedded in a document. The model has no separate inline-object
+/// shape, so an image lives on the <see cref="InlineStyle"/> of a run whose text
+/// is the single object replacement character <see cref="Placeholder"/>: the
+/// image occupies exactly one character position, which is what makes carets,
+/// selections, deletion, and paragraph splitting work on it without a second set
+/// of rules.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Instances are compared by reference, so two runs carrying the same image
+/// object merge and two runs carrying equal bytes do not. That keeps a document
+/// that repeats one picture cheap without forcing a byte comparison into every
+/// run-normalization pass.
+/// </para>
+/// <para>
+/// <strong>The payload is a <see cref="BImageResource"/>.</strong> It may hold
+/// encoded bytes or decoded samples, and the difference is visible rather than
+/// hidden: a picture read from a DOCX part has bytes a writer can copy through
+/// untouched, and a picture recovered from inside a PDF has only pixels. Code
+/// that needs bytes asks for them and handles their absence.
+/// </para>
+/// <para>
+/// <strong>The <see cref="ResourceId"/> is not authorization.</strong> It names
+/// an entry in the conversion context that produced this image, and a writer
+/// checks that entry before emitting anything. An image whose id belongs to
+/// another conversion — pasted, merged, deserialized — finds no entry in the
+/// destination and its resource has to be decided on again.
+/// </para>
+/// <para>
+/// <strong>Dimensions are points, and null means auto.</strong> Never zero, never
+/// NaN, never infinite: a sentinel that is also a legal value is a bug waiting for
+/// a document that means it. Both null takes the resource's intrinsic pixels at
+/// 96 per inch; one null preserves the intrinsic aspect ratio; and a resource
+/// with no intrinsic size cannot resolve either, which is a reportable condition
+/// rather than a default.
+/// </para>
+/// </remarks>
 public sealed class InlineImage(
     BImageResource resource,
     DocumentResourceId resourceId = default,

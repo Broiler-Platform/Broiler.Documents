@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
-using System.Text;
 using Broiler.Documents.Model;
 using Broiler.Documents.Model.Text;
 using Broiler.Graphics.Color;
@@ -290,18 +289,6 @@ public sealed partial class DocumentLayout
         return digit ? 3 : 0;
     }
 
-    /// <summary>
-    /// Puts a drop cap's pieces on the first line of its paragraph, left of
-    /// where that line's text starts and lowered to the baseline of the last
-    /// line the drop spans, as LibreOffice and Word set one.
-    /// </summary>
-    /// <remarks>
-    /// The pieces join the first line after it has been measured, so the drop
-    /// makes no line taller; the lines beside it were already narrowed by
-    /// <paramref name="indent"/>. A paragraph with fewer lines than the drop
-    /// spans is made as tall as the lines it would have had, so the drop does
-    /// not run into the paragraph below.
-    /// </remarks>
     /// <summary>The style of the run holding <paramref name="offset"/>, or the paragraph mark's past the text.</summary>
     private static InlineStyle RunStyleAt(RichTextParagraph paragraph, int offset)
     {
@@ -319,6 +306,18 @@ public sealed partial class DocumentLayout
         return paragraph.MarkStyle;
     }
 
+    /// <summary>
+    /// Puts a drop cap's pieces on the first line of its paragraph, left of
+    /// where that line's text starts and lowered to the baseline of the last
+    /// line the drop spans, as LibreOffice and Word set one.
+    /// </summary>
+    /// <remarks>
+    /// The pieces join the first line after it has been measured, so the drop
+    /// makes no line taller; the lines beside it were already narrowed by
+    /// <paramref name="indent"/>. A paragraph with fewer lines than the drop
+    /// spans is made as tall as the lines it would have had, so the drop does
+    /// not run into the paragraph below.
+    /// </remarks>
     private static void PlaceDropCap(List<LayoutPiece> pieces, DropCap dropCap, int spanned, double indent, List<LayoutLine> lines,
         double firstTextLeft)
     {

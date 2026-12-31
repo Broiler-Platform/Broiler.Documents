@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Broiler.Documents.Model.Tables;
-using Broiler.Graphics.Color;
 
 namespace Broiler.Documents.Model;
 

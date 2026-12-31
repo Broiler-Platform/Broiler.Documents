@@ -319,10 +319,6 @@ public sealed partial class DocumentLayout
     }
 
     /// <summary>
-    /// Grows a spanning cell's box down over the rows it covers, now that their
-    /// heights are known.
-    /// </summary>
-    /// <summary>
     /// Makes each group of rows tied by cells that span them, and too tall for
     /// a page, one box that breaks across pages (<see cref="RowBox.Stack"/>),
     /// as Writer splits the rows a merged cell covers and continues the cell
@@ -367,6 +363,10 @@ public sealed partial class DocumentLayout
         }
     }
 
+    /// <summary>
+    /// Grows a spanning cell's box down over the rows it covers, now that their
+    /// heights are known.
+    /// </summary>
     private static void ExtendRowSpans(List<RowBox> rows)
     {
         for (int r = 0; r < rows.Count; r++)
@@ -1029,7 +1029,7 @@ public sealed partial class DocumentLayout
     private const double MinimumWrapRoom = 72;
 
     /// <summary>
-    /// The box a floating table keeps text out of on its page, its clearance
+    /// The boxes the page's floating shapes keep text out of, their clearance
     /// included, in page coordinates.
     /// </summary>
     private IEnumerable<(double Top, double Bottom, double Left, double Right)> GetPageWrappingShapes(int pageNumber, DocumentPageBox setup)

@@ -641,7 +641,7 @@ public sealed partial class DocumentPagePainter
     /// So is East Asian text set in its East Asian font
     /// (<see cref="LayoutPiece.EastAsianFont"/>) where that font has a face of
     /// its own and no face has the character: tdf49073.rtf's Japanese in
-    /// <c>\dbchf</c> Liberation Serif is a blank page in LibreOffice. A
+    /// <c>\dbch\af</c> Liberation Serif is a blank page in LibreOffice. A
     /// family with no face of its own is left to the renderer: LibreOffice
     /// replaces it with a face of its own choosing, not the one this layout
     /// falls back to, and fdo77996.rtf's Chinese in such a font is drawn as

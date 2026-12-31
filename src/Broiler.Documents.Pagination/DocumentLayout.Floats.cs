@@ -296,14 +296,6 @@ public sealed partial class DocumentLayout
         /// text, then stands the table that distance off it; tdf134227.docx).
         /// <paramref name="aside"/> is how far right that moves the table.
         /// </remarks>
-        //
-        // A floating table placed from the left is passed on its right instead
-        // when the table fits between it and the column's right edge: Writer
-        // shifts an inline table right of the split frame a floating table is
-        // imported as rather than down (SwTabFrame::CalcFlyOffsets, which
-        // measures the room from the frame's edge without its distance from
-        // text, then stands the table that distance off it; tdf134227.docx).
-        // aside is how far right that moves the table.
         public double Below(double top, List<RowBox> rows, TextPlace place, out double aside)
         {
             aside = 0;
