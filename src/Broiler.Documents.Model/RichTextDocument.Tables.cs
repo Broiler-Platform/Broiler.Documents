@@ -320,9 +320,17 @@ public sealed partial class RichTextDocument
         Func<CellValue, string>? valueFormatter = null)
     {
         ArgumentNullException.ThrowIfNull(table);
+        RichTextParagraph[]? paragraphs = null;
+        return EvaluateTableFormulas(table, valueFormatter, ref paragraphs);
+    }
+
+    // The results go into paragraphs, a copy of the document's that is made when there
+    // is one to write. Further tables of a document write into the same one.
+    private (RichTextDocument Document, TableEvaluationResult Result) EvaluateTableFormulas(
+        DocumentTable table, Func<CellValue, string>? valueFormatter, ref RichTextParagraph[]? paragraphs)
+    {
         int tableIndex = IndexOfTable(table);
         var result = TableFormulaEngine.Evaluate(table, this);
-        RichTextParagraph[]? paragraphs = null;
 
         var updatedRows = new List<TableRow>(table.Rows.Count);
         for (int r = 0; r < table.Rows.Count; r++)
@@ -406,11 +414,12 @@ public sealed partial class RichTextDocument
         Func<CellValue, string>? valueFormatter = null)
     {
         var currentDoc = this;
+        RichTextParagraph[]? paragraphs = null;
         var results = new List<TableEvaluationResult>(Tables.Count);
         for (int i = 0; i < currentDoc.Tables.Count; i++)
         {
             var table = currentDoc.Tables[i];
-            var (updatedDoc, res) = currentDoc.EvaluateTableFormulas(table, valueFormatter);
+            var (updatedDoc, res) = currentDoc.EvaluateTableFormulas(table, valueFormatter, ref paragraphs);
             currentDoc = updatedDoc;
             results.Add(res);
         }
@@ -423,10 +432,19 @@ public sealed partial class RichTextDocument
     public RichTextDocument FormatTableCells(DocumentTable table, CultureInfo? culture = null)
     {
         ArgumentNullException.ThrowIfNull(table);
-        int tableIndex = IndexOfTable(table);
-        if (tableIndex < 0) return this;
+        return FormatTableCells(IndexOfTable(table) < 0 ? [] : [table], culture);
+    }
 
+    private RichTextDocument FormatTableCells(IReadOnlyList<DocumentTable> tables, CultureInfo? culture)
+    {
         RichTextParagraph[]? paragraphs = null;
+        foreach (DocumentTable table in tables)
+            FormatCells(table, culture, ref paragraphs);
+        return paragraphs is null ? this : Copy(paragraphs: paragraphs);
+    }
+
+    private void FormatCells(DocumentTable table, CultureInfo? culture, ref RichTextParagraph[]? paragraphs)
+    {
         for (int r = 0; r < table.Rows.Count; r++)
         {
             var row = table.Rows[r];
@@ -451,18 +469,10 @@ public sealed partial class RichTextDocument
                 paragraphs[cell.ParagraphIndex] = RichTextParagraph.Create(formatted.Text, style, p.Style);
             }
         }
-
-        return paragraphs is null ? this : Copy(paragraphs: paragraphs);
     }
 
     /// <summary>
     /// Applies <see cref="TableCell.NumberFormat"/> formatting and text color to all tables in this document.
     /// </summary>
-    public RichTextDocument FormatAllTableCells(CultureInfo? culture = null)
-    {
-        var currentDoc = this;
-        foreach (var table in Tables)
-            currentDoc = currentDoc.FormatTableCells(table, culture);
-        return currentDoc;
-    }
+    public RichTextDocument FormatAllTableCells(CultureInfo? culture = null) => FormatTableCells(Tables, culture);
 }

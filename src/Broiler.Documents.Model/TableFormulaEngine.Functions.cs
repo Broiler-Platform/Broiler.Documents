@@ -32,33 +32,33 @@ public static partial class TableFormulaEngine
         ["MEDIAN"] = Median,
 
         // Math Functions
-        ["ABS"] = Absolute,
+        ["ABS"] = OfNumber(static number => CellValue.FromNumber(Math.Abs(number))),
         ["ROUND"] = Round,
         ["INT"] = static (func, ctx) => Truncate("INT", func, ctx),
         ["TRUNC"] = static (func, ctx) => Truncate("TRUNC", func, ctx),
         ["MOD"] = Modulo,
-        ["SQRT"] = SquareRoot,
+        ["SQRT"] = OfNumber(static number => number < 0 ? CellValue.FromError(FormulaError.Num) : CellValue.FromNumber(Math.Sqrt(number))),
         ["POWER"] = Power,
-        ["SIGN"] = Sign,
+        ["SIGN"] = OfNumber(static number => CellValue.FromNumber(Math.Sign(number))),
 
         // Logical Functions
         ["AND"] = And,
         ["OR"] = Or,
-        ["NOT"] = Not,
-        ["ISNUMBER"] = IsNumber,
-        ["ISTEXT"] = IsText,
-        ["ISBLANK"] = IsBlank,
-        ["ISERROR"] = IsError,
+        ["NOT"] = OfValue(static value => value.AsBoolean(out bool given) ? CellValue.FromBoolean(!given) : CellValue.FromError(FormulaError.Value)),
+        ["ISNUMBER"] = OfAnything(static value => CellValue.FromBoolean(value.IsNumber)),
+        ["ISTEXT"] = OfAnything(static value => CellValue.FromBoolean(value.IsText)),
+        ["ISBLANK"] = OfAnything(static value => CellValue.FromBoolean(value.IsEmpty)),
+        ["ISERROR"] = OfAnything(static value => CellValue.FromBoolean(value.IsError)),
 
         // Text Functions
         ["CONCAT"] = Concatenate,
         ["CONCATENATE"] = Concatenate,
-        ["LEN"] = Length,
-        ["UPPER"] = Upper,
-        ["LOWER"] = Lower,
-        ["TRIM"] = Trim,
-        ["LEFT"] = Left,
-        ["RIGHT"] = Right,
+        ["LEN"] = OfValue(static value => CellValue.FromNumber(value.Format().Length)),
+        ["UPPER"] = OfValue(static value => CellValue.FromText(value.Format().ToUpperInvariant())),
+        ["LOWER"] = OfValue(static value => CellValue.FromText(value.Format().ToLowerInvariant())),
+        ["TRIM"] = OfValue(static value => CellValue.FromText(value.Format().Trim())),
+        ["LEFT"] = static (func, ctx) => End(func, ctx, static (text, length) => text[..length]),
+        ["RIGHT"] = static (func, ctx) => End(func, ctx, static (text, length) => text[^length..]),
         ["MID"] = Middle,
         ["FIND"] = static (func, ctx) => Find("FIND", func, ctx),
         ["SEARCH"] = static (func, ctx) => Find("SEARCH", func, ctx),
@@ -68,15 +68,15 @@ public static partial class TableFormulaEngine
         ["TODAY"] = Today,
         ["NOW"] = Now,
         ["DATE"] = Date,
-        ["YEAR"] = static (func, ctx) => DatePart("YEAR", func, ctx),
-        ["MONTH"] = static (func, ctx) => DatePart("MONTH", func, ctx),
-        ["DAY"] = static (func, ctx) => DatePart("DAY", func, ctx),
+        ["YEAR"] = OfDate(static date => date.Year),
+        ["MONTH"] = OfDate(static date => date.Month),
+        ["DAY"] = OfDate(static date => date.Day),
 
         // Lookup & Reference Functions
         ["INDEX"] = Index,
         ["MATCH"] = Match,
-        ["VLOOKUP"] = VerticalLookup,
-        ["HLOOKUP"] = HorizontalLookup,
+        ["VLOOKUP"] = static (func, ctx) => Lookup(func, ctx, down: true),
+        ["HLOOKUP"] = static (func, ctx) => Lookup(func, ctx, down: false),
 
         // Conditional Aggregates
         ["COUNTIF"] = CountIf,
@@ -87,6 +87,32 @@ public static partial class TableFormulaEngine
         Functions.TryGetValue(func.Name, out FormulaFunction? function)
             ? function(func, ctx)
             : CellValue.FromError(FormulaError.Name);
+
+    // Functions of one value
+
+    /// <summary>A function of one value, whatever it is.</summary>
+    private static FormulaFunction OfAnything(Func<CellValue, CellValue> function) => (func, ctx) =>
+        func.Arguments.Count == 1 ? function(EvaluateNode(func.Arguments[0], ctx)) : CellValue.FromError(FormulaError.Value);
+
+    /// <summary>A function of one value, which gives an error it is handed back.</summary>
+    private static FormulaFunction OfValue(Func<CellValue, CellValue> function) =>
+        OfAnything(value => value.IsError ? value : function(value));
+
+    private static FormulaFunction OfNumber(Func<double, CellValue> function) =>
+        OfValue(value => value.AsDouble(out double number) ? function(number) : CellValue.FromError(FormulaError.Value));
+
+    /// <summary>A part of a date, given as a serial number or as text that reads as one.</summary>
+    private static FormulaFunction OfDate(Func<DateTime, int> part) => OfValue(value =>
+    {
+        if (!value.AsDouble(out double serial))
+        {
+            if (!CellCoercion.TryCoerceToDateTime(value.Format(), out DateTime date))
+                return CellValue.FromError(FormulaError.Value);
+            serial = CellDateSerial.ToSerial(date);
+        }
+
+        return CellValue.FromNumber(part(CellDateSerial.FromSerial(serial)));
+    });
 
     // Short-circuiting functions
 
@@ -166,15 +192,6 @@ public static partial class TableFormulaEngine
 
     // Math Functions
 
-    private static CellValue Absolute(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        if (!val.AsDouble(out double d)) return CellValue.FromError(FormulaError.Value);
-        return CellValue.FromNumber(Math.Abs(d));
-    }
-
     private static CellValue Round(FunctionCallNode func, FormulaContext ctx)
     {
         if (func.Arguments.Count < 1 || func.Arguments.Count > 2) return CellValue.FromError(FormulaError.Value);
@@ -230,16 +247,6 @@ public static partial class TableFormulaEngine
         return CellValue.FromNumber(n - d * Math.Floor(n / d));
     }
 
-    private static CellValue SquareRoot(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        if (!val.AsDouble(out double d)) return CellValue.FromError(FormulaError.Value);
-        if (d < 0) return CellValue.FromError(FormulaError.Num);
-        return CellValue.FromNumber(Math.Sqrt(d));
-    }
-
     private static CellValue Power(FunctionCallNode func, FormulaContext ctx)
     {
         if (func.Arguments.Count != 2) return CellValue.FromError(FormulaError.Value);
@@ -252,15 +259,6 @@ public static partial class TableFormulaEngine
         double pow = Math.Pow(b, e);
         if (double.IsNaN(pow) || double.IsInfinity(pow)) return CellValue.FromError(FormulaError.Num);
         return CellValue.FromNumber(pow);
-    }
-
-    private static CellValue Sign(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        if (!val.AsDouble(out double d)) return CellValue.FromError(FormulaError.Value);
-        return CellValue.FromNumber(Math.Sign(d));
     }
 
     // Logical Functions
@@ -295,43 +293,6 @@ public static partial class TableFormulaEngine
         return CellValue.False;
     }
 
-    private static CellValue Not(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        if (!val.AsBoolean(out bool b)) return CellValue.FromError(FormulaError.Value);
-        return CellValue.FromBoolean(!b);
-    }
-
-    private static CellValue IsNumber(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        return CellValue.FromBoolean(val.IsNumber);
-    }
-
-    private static CellValue IsText(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        return CellValue.FromBoolean(val.IsText);
-    }
-
-    private static CellValue IsBlank(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        return CellValue.FromBoolean(val.IsEmpty);
-    }
-
-    private static CellValue IsError(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        return CellValue.FromBoolean(val.IsError);
-    }
-
     // Text Functions
 
     private static CellValue Concatenate(FunctionCallNode func, FormulaContext ctx)
@@ -348,39 +309,8 @@ public static partial class TableFormulaEngine
         return CellValue.FromText(sb.ToString());
     }
 
-    private static CellValue Length(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        return CellValue.FromNumber(val.Format().Length);
-    }
-
-    private static CellValue Upper(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        return CellValue.FromText(val.Format().ToUpperInvariant());
-    }
-
-    private static CellValue Lower(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        return CellValue.FromText(val.Format().ToLowerInvariant());
-    }
-
-    private static CellValue Trim(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        return CellValue.FromText(val.Format().Trim());
-    }
-
-    private static CellValue Left(FunctionCallNode func, FormulaContext ctx)
+    /// <summary>As many characters of a text's start or end as are asked for: one, where nothing is said.</summary>
+    private static CellValue End(FunctionCallNode func, FormulaContext ctx, Func<string, int, string> cut)
     {
         if (func.Arguments.Count < 1 || func.Arguments.Count > 2) return CellValue.FromError(FormulaError.Value);
         var val = EvaluateNode(func.Arguments[0], ctx);
@@ -394,28 +324,9 @@ public static partial class TableFormulaEngine
             if (!nVal.AsDouble(out double dChars)) return CellValue.FromError(FormulaError.Value);
             numChars = (int)dChars;
         }
-        if (numChars < 0) return CellValue.FromError(FormulaError.Value);
-        if (numChars >= text.Length) return CellValue.FromText(text);
-        return CellValue.FromText(text[..numChars]);
-    }
-
-    private static CellValue Right(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count < 1 || func.Arguments.Count > 2) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        string text = val.Format();
-        int numChars = 1;
-        if (func.Arguments.Count > 1)
-        {
-            var nVal = EvaluateNode(func.Arguments[1], ctx);
-            if (nVal.IsError) return nVal;
-            if (!nVal.AsDouble(out double dChars)) return CellValue.FromError(FormulaError.Value);
-            numChars = (int)dChars;
-        }
-        if (numChars < 0) return CellValue.FromError(FormulaError.Value);
-        if (numChars >= text.Length) return CellValue.FromText(text);
-        return CellValue.FromText(text[^numChars..]);
+        return numChars < 0
+            ? CellValue.FromError(FormulaError.Value)
+            : CellValue.FromText(numChars >= text.Length ? text : cut(text, numChars));
     }
 
     private static CellValue Middle(FunctionCallNode func, FormulaContext ctx)
@@ -555,29 +466,6 @@ public static partial class TableFormulaEngine
         }
     }
 
-    private static CellValue DatePart(string name, FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count != 1) return CellValue.FromError(FormulaError.Value);
-        var val = EvaluateNode(func.Arguments[0], ctx);
-        if (val.IsError) return val;
-        if (!val.AsDouble(out double serial))
-        {
-            if (CellCoercion.TryCoerceToDateTime(val.Format(), out var parsedDt))
-                serial = CellDateSerial.ToSerial(parsedDt);
-            else
-                return CellValue.FromError(FormulaError.Value);
-        }
-
-        var dt = CellDateSerial.FromSerial(serial);
-        return name switch
-        {
-            "YEAR" => CellValue.FromNumber(dt.Year),
-            "MONTH" => CellValue.FromNumber(dt.Month),
-            "DAY" => CellValue.FromNumber(dt.Day),
-            _ => CellValue.FromError(FormulaError.Name)
-        };
-    }
-
     // Lookup & Reference Functions
 
     private static CellValue Index(FunctionCallNode func, FormulaContext ctx)
@@ -586,9 +474,7 @@ public static partial class TableFormulaEngine
             return CellValue.FromError(FormulaError.Value);
 
         FormulaError rangeError = GetRangeDimensions(func.Arguments[0], ctx, out int rowCount, out int colCount, out var getCell);
-
         if (rangeError != FormulaError.None)
-
             return CellValue.FromError(rangeError);
 
         var rowArg = EvaluateNode(func.Arguments[1], ctx);
@@ -625,9 +511,7 @@ public static partial class TableFormulaEngine
         if (target.IsError) return target;
 
         FormulaError rangeError = GetRangeDimensions(func.Arguments[1], ctx, out int rowCount, out int colCount, out var getCell);
-
         if (rangeError != FormulaError.None)
-
             return CellValue.FromError(rangeError);
 
         int matchType = 1;
@@ -644,54 +528,42 @@ public static partial class TableFormulaEngine
         if (!isRow && !isCol)
             return CellValue.FromError(FormulaError.NA);
 
-        int length = isRow ? colCount : rowCount;
-        CellValue GetItem(int idx) => isRow ? getCell(0, idx) : getCell(idx, 0);
-
-        if (matchType == 0)
-        {
-            for (int i = 0; i < length; i++)
-            {
-                var item = GetItem(i);
-                if (ValuesEqual(target, item))
-                    return CellValue.FromNumber(i + 1);
-            }
-            return CellValue.FromError(FormulaError.NA);
-        }
-        else if (matchType > 0)
-        {
-            int lastMatch = -1;
-            for (int i = 0; i < length; i++)
-            {
-                var item = GetItem(i);
-                int comp = CompareValues(item, target);
-                if (comp <= 0)
-                    lastMatch = i;
-                else if (comp > 0)
-                    break;
-            }
-            if (lastMatch >= 0)
-                return CellValue.FromNumber(lastMatch + 1);
-            return CellValue.FromError(FormulaError.NA);
-        }
-        else
-        {
-            int lastMatch = -1;
-            for (int i = 0; i < length; i++)
-            {
-                var item = GetItem(i);
-                int comp = CompareValues(item, target);
-                if (comp >= 0)
-                    lastMatch = i;
-                else if (comp < 0)
-                    break;
-            }
-            if (lastMatch >= 0)
-                return CellValue.FromNumber(lastMatch + 1);
-            return CellValue.FromError(FormulaError.NA);
-        }
+        int found = FindAmong(target, isRow ? colCount : rowCount, i => isRow ? getCell(0, i) : getCell(i, 0), Math.Sign(matchType));
+        return found < 0 ? CellValue.FromError(FormulaError.NA) : CellValue.FromNumber(found + 1);
     }
 
-    private static CellValue VerticalLookup(FunctionCallNode func, FormulaContext ctx)
+    /// <summary>
+    /// Where a value is among <paramref name="count"/> others: with no
+    /// <paramref name="order"/>, the first that equals it, and otherwise the last
+    /// before they pass it, ascending (1) or descending (-1). Negative for nowhere.
+    /// </summary>
+    private static int FindAmong(CellValue target, int count, Func<int, CellValue> valueAt, int order)
+    {
+        int last = -1;
+        for (int i = 0; i < count; i++)
+        {
+            CellValue value = valueAt(i);
+            if (order == 0)
+            {
+                if (ValuesEqual(target, value))
+                    return i;
+                continue;
+            }
+
+            if (Math.Sign(CompareValues(value, target)) == order)
+                break;
+            last = i;
+        }
+
+        return last;
+    }
+
+    /// <summary>
+    /// VLOOKUP, which looks <paramref name="down"/> the first column of a range and
+    /// gives a cell of the row it finds, and HLOOKUP, which looks along the first
+    /// row and gives one of the column.
+    /// </summary>
+    private static CellValue Lookup(FunctionCallNode func, FormulaContext ctx, bool down)
     {
         if (func.Arguments.Count < 3 || func.Arguments.Count > 4)
             return CellValue.FromError(FormulaError.Value);
@@ -700,17 +572,15 @@ public static partial class TableFormulaEngine
         if (target.IsError) return target;
 
         FormulaError rangeError = GetRangeDimensions(func.Arguments[1], ctx, out int rowCount, out int colCount, out var getCell);
-
         if (rangeError != FormulaError.None)
-
             return CellValue.FromError(rangeError);
 
-        var colArg = EvaluateNode(func.Arguments[2], ctx);
-        if (colArg.IsError) return colArg;
-        if (!colArg.AsDouble(out double dCol)) return CellValue.FromError(FormulaError.Value);
-        int colIndex = (int)dCol;
+        var indexArg = EvaluateNode(func.Arguments[2], ctx);
+        if (indexArg.IsError) return indexArg;
+        if (!indexArg.AsDouble(out double dIndex)) return CellValue.FromError(FormulaError.Value);
+        int index = (int)dIndex;
 
-        if (colIndex < 1 || colIndex > colCount)
+        if (index < 1 || index > (down ? colCount : rowCount))
             return CellValue.FromError(FormulaError.Ref);
 
         bool rangeLookup = true;
@@ -727,96 +597,9 @@ public static partial class TableFormulaEngine
             }
         }
 
-        if (!rangeLookup)
-        {
-            for (int r = 0; r < rowCount; r++)
-            {
-                var key = getCell(r, 0);
-                if (ValuesEqual(target, key))
-                    return getCell(r, colIndex - 1);
-            }
-            return CellValue.FromError(FormulaError.NA);
-        }
-        else
-        {
-            int lastRow = -1;
-            for (int r = 0; r < rowCount; r++)
-            {
-                var key = getCell(r, 0);
-                int comp = CompareValues(key, target);
-                if (comp <= 0)
-                    lastRow = r;
-                else if (comp > 0)
-                    break;
-            }
-            if (lastRow >= 0)
-                return getCell(lastRow, colIndex - 1);
-            return CellValue.FromError(FormulaError.NA);
-        }
-    }
-
-    private static CellValue HorizontalLookup(FunctionCallNode func, FormulaContext ctx)
-    {
-        if (func.Arguments.Count < 3 || func.Arguments.Count > 4)
-            return CellValue.FromError(FormulaError.Value);
-
-        var target = EvaluateNode(func.Arguments[0], ctx);
-        if (target.IsError) return target;
-
-        FormulaError rangeError = GetRangeDimensions(func.Arguments[1], ctx, out int rowCount, out int colCount, out var getCell);
-
-        if (rangeError != FormulaError.None)
-
-            return CellValue.FromError(rangeError);
-
-        var rowArg = EvaluateNode(func.Arguments[2], ctx);
-        if (rowArg.IsError) return rowArg;
-        if (!rowArg.AsDouble(out double dRow)) return CellValue.FromError(FormulaError.Value);
-        int rowIndex = (int)dRow;
-
-        if (rowIndex < 1 || rowIndex > rowCount)
-            return CellValue.FromError(FormulaError.Ref);
-
-        bool rangeLookup = true;
-        if (func.Arguments.Count > 3)
-        {
-            var rArg = EvaluateNode(func.Arguments[3], ctx);
-            if (rArg.IsError) return rArg;
-            if (!rArg.AsBoolean(out rangeLookup))
-            {
-                if (rArg.AsDouble(out double dBool))
-                    rangeLookup = dBool != 0;
-                else
-                    return CellValue.FromError(FormulaError.Value);
-            }
-        }
-
-        if (!rangeLookup)
-        {
-            for (int c = 0; c < colCount; c++)
-            {
-                var key = getCell(0, c);
-                if (ValuesEqual(target, key))
-                    return getCell(rowIndex - 1, c);
-            }
-            return CellValue.FromError(FormulaError.NA);
-        }
-        else
-        {
-            int lastCol = -1;
-            for (int c = 0; c < colCount; c++)
-            {
-                var key = getCell(0, c);
-                int comp = CompareValues(key, target);
-                if (comp <= 0)
-                    lastCol = c;
-                else if (comp > 0)
-                    break;
-            }
-            if (lastCol >= 0)
-                return getCell(rowIndex - 1, lastCol);
-            return CellValue.FromError(FormulaError.NA);
-        }
+        int found = FindAmong(target, down ? rowCount : colCount, i => down ? getCell(i, 0) : getCell(0, i), rangeLookup ? 1 : 0);
+        return found < 0 ? CellValue.FromError(FormulaError.NA)
+            : down ? getCell(found, index - 1) : getCell(index - 1, found);
     }
 
     // Conditional Aggregates
@@ -831,13 +614,13 @@ public static partial class TableFormulaEngine
         var critVal = EvaluateNode(func.Arguments[1], ctx);
         if (critVal.IsError) return critVal;
 
+        Func<CellValue, bool> matches = Criterion(critVal);
         int count = 0;
         for (int r = 0; r < rowCount; r++)
         {
             for (int c = 0; c < colCount; c++)
             {
-                var cell = getCell(r, c);
-                if (MatchesCriteria(cell, critVal))
+                if (matches(getCell(r, c)))
                     count++;
             }
         }
@@ -863,13 +646,13 @@ public static partial class TableFormulaEngine
             getSumCell = sumCellFunc;
         }
 
+        Func<CellValue, bool> matches = Criterion(critVal);
         double sum = 0;
         for (int r = 0; r < rowCount; r++)
         {
             for (int c = 0; c < colCount; c++)
             {
-                var cell = getCell(r, c);
-                if (MatchesCriteria(cell, critVal))
+                if (matches(getCell(r, c)))
                 {
                     var sumVal = getSumCell(r, c);
                     if (sumVal.IsNumber) sum += sumVal.Number;
@@ -931,52 +714,43 @@ public static partial class TableFormulaEngine
         return string.Equals(a.Format(), b.Format(), StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool MatchesCriteria(CellValue cellVal, CellValue critVal)
+    /// <summary>
+    /// What COUNTIF and SUMIF ask of a cell, "&gt;=5" or "apple", read once for all
+    /// the cells it is asked of.
+    /// </summary>
+    private static Func<CellValue, bool> Criterion(CellValue criterion)
     {
-        string crit = critVal.Format().Trim();
-        if (crit.StartsWith(">="))
+        string text = criterion.Format().Trim();
+        string comparison = text switch
         {
-            if (double.TryParse(crit[2..], NumberStyles.Float, CultureInfo.InvariantCulture, out double n))
-                return cellVal.IsNumber && cellVal.Number >= n;
-            return false;
-        }
-        if (crit.StartsWith("<="))
+            ['>' or '<', '=', ..] or ['<', '>', ..] => text[..2],
+            ['>' or '<' or '=', ..] => text[..1],
+            _ => string.Empty,
+        };
+        string operand = text[comparison.Length..];
+        double? number = double.TryParse(operand, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) ? parsed : null;
+        switch (comparison)
         {
-            if (double.TryParse(crit[2..], NumberStyles.Float, CultureInfo.InvariantCulture, out double n))
-                return cellVal.IsNumber && cellVal.Number <= n;
-            return false;
-        }
-        if (crit.StartsWith("<>"))
-        {
-            string expected = crit[2..];
-            if (double.TryParse(expected, NumberStyles.Float, CultureInfo.InvariantCulture, out double n))
-                return !cellVal.IsNumber || cellVal.Number != n;
-            return !string.Equals(cellVal.Format(), expected, StringComparison.OrdinalIgnoreCase);
-        }
-        if (crit.StartsWith('>'))
-        {
-            if (double.TryParse(crit[1..], NumberStyles.Float, CultureInfo.InvariantCulture, out double n))
-                return cellVal.IsNumber && cellVal.Number > n;
-            return false;
-        }
-        if (crit.StartsWith('<'))
-        {
-            if (double.TryParse(crit[1..], NumberStyles.Float, CultureInfo.InvariantCulture, out double n))
-                return cellVal.IsNumber && cellVal.Number < n;
-            return false;
-        }
-        if (crit.StartsWith('='))
-        {
-            crit = crit[1..];
+            case ">=":
+                return cell => cell.IsNumber && cell.Number >= number;
+            case "<=":
+                return cell => cell.IsNumber && cell.Number <= number;
+            case ">":
+                return cell => cell.IsNumber && cell.Number > number;
+            case "<":
+                return cell => cell.IsNumber && cell.Number < number;
+            case "<>":
+                return number is null
+                    ? cell => !string.Equals(cell.Format(), operand, StringComparison.OrdinalIgnoreCase)
+                    : cell => !cell.IsNumber || cell.Number != number;
         }
 
-        if (critVal.IsNumber && cellVal.IsNumber)
-            return Math.Abs(cellVal.Number - critVal.Number) < 1e-9;
+        if (number is null)
+            return cell => string.Equals(cell.Format(), operand, StringComparison.OrdinalIgnoreCase);
 
-        if (double.TryParse(crit, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedN))
-            return cellVal.IsNumber && Math.Abs(cellVal.Number - parsedN) < 1e-9;
-
-        return string.Equals(cellVal.Format(), crit, StringComparison.OrdinalIgnoreCase);
+        // A number is taken as it is, not as it is written, which rounds it.
+        double equal = criterion.IsNumber ? criterion.Number : number.Value;
+        return cell => cell.IsNumber && Math.Abs(cell.Number - equal) < 1e-9;
     }
 
     /// <summary>The aggregate of every value the arguments name, each range taken from what is already known of it.</summary>

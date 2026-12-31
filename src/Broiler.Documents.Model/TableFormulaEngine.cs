@@ -1164,7 +1164,7 @@ public static partial class TableFormulaEngine
         IReadOnlyDictionary<CellAddress, CellValue>? initialValues = null,
         Func<string, CellAddress, CellValue>? crossSheetLookup = null)
     {
-        var grid = TableGrid.FromTable(table);
+        TableGrid grid = table.ToGrid();
         int rowCount = grid.RowCount;
         int colCount = grid.ColumnCount;
 
@@ -1290,15 +1290,9 @@ public static partial class TableFormulaEngine
         Func<string, TableGrid?>? crossSheetGrid = null;
         if (crossSheetLookup == null && document != null && document.Tables.Count > 1)
         {
-            var tableMap = new Dictionary<string, DocumentTable>(StringComparer.OrdinalIgnoreCase);
-            for (int t = 0; t < document.Tables.Count; t++)
-            {
-                var docTable = document.Tables[t];
-                string name = !string.IsNullOrWhiteSpace(docTable.Name) ? docTable.Name : $"Sheet{t + 1}";
-                tableMap[name] = docTable;
-            }
-
-            crossSheetGrid = sheetName => tableMap.TryGetValue(sheetName, out DocumentTable? targetTable)
+            // Gathered when a formula names another table, which few do.
+            Dictionary<string, DocumentTable>? sheets = null;
+            crossSheetGrid = sheetName => (sheets ??= TablesByName(document)).TryGetValue(sheetName, out DocumentTable? targetTable)
                 ? targetTable.ToGrid()
                 : null;
             crossSheetLookup = (sName, cAddr) =>
@@ -1732,6 +1726,19 @@ public static partial class TableFormulaEngine
         }
 
         return CellValue.FromError(FormulaError.Value);
+    }
+
+    /// <summary>The tables of a document by name, one without a name as the sheet its place makes it.</summary>
+    private static Dictionary<string, DocumentTable> TablesByName(RichTextDocument document)
+    {
+        var tables = new Dictionary<string, DocumentTable>(StringComparer.OrdinalIgnoreCase);
+        for (int t = 0; t < document.Tables.Count; t++)
+        {
+            DocumentTable table = document.Tables[t];
+            tables[!string.IsNullOrWhiteSpace(table.Name) ? table.Name : $"Sheet{t + 1}"] = table;
+        }
+
+        return tables;
     }
 
     private static int CompareValues(CellValue a, CellValue b)
