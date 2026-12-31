@@ -69,10 +69,10 @@ public sealed partial class DocumentPagePainter
             cell.Borders.Top.IsVisible || cell.Borders.Bottom.IsVisible))
             return;
 
-        var lefts = new CellsByEdge(cells, static bounds => bounds.Left);
-        var rights = new CellsByEdge(cells, static bounds => bounds.Right);
-        var tops = new CellsByEdge(cells, static bounds => bounds.Top);
-        var bottoms = new CellsByEdge(cells, static bounds => bounds.Bottom);
+        var lefts = new CellsByEdge(cells, static bounds => (bounds.Left, bounds.Top, bounds.Bottom));
+        var rights = new CellsByEdge(cells, static bounds => (bounds.Right, bounds.Top, bounds.Bottom));
+        var tops = new CellsByEdge(cells, static bounds => (bounds.Top, bounds.Left, bounds.Right));
+        var bottoms = new CellsByEdge(cells, static bounds => (bounds.Bottom, bounds.Left, bounds.Right));
         var shared = new List<(int Cell, double Start, double End)>();
 
         for (int i = 0; i < cells.Count; i++)
@@ -96,16 +96,10 @@ public sealed partial class DocumentPagePainter
             if (!trailing && !border.IsVisible)
                 return;
 
-            (double start, double end) = Extent(index);
+            BRect bounds = cells[index].Bounds;
+            (double start, double end) = horizontal ? (bounds.Left, bounds.Right) : (bounds.Top, bounds.Bottom);
             shared.Clear();
-            foreach (int other in facing.At(at))
-            {
-                (double otherStart, double otherEnd) = Extent(other);
-                double from = Math.Max(start, otherStart);
-                double to = Math.Min(end, otherEnd);
-                if (other != index && to > from + EdgeTolerance)
-                    shared.Add((other, from, to));
-            }
+            facing.AddBeside(index, at, start, end, shared);
 
             if (trailing)
             {
@@ -134,12 +128,6 @@ public sealed partial class DocumentPagePainter
             if (reached < end - EdgeTolerance)
                 Draw(border, inside, reached, end, leading: !trailing);
 
-            (double Start, double End) Extent(int cell)
-            {
-                BRect bounds = cells[cell].Bounds;
-                return horizontal ? (bounds.Left, bounds.Right) : (bounds.Top, bounds.Bottom);
-            }
-
             void Draw(TableBorder line, double across, double from, double to, bool leading) =>
                 DrawBorderEdge(list, horizontal
                     ? new BRect(from, across, to - from, line.Width)
@@ -148,45 +136,90 @@ public sealed partial class DocumentPagePainter
     }
 
     /// <summary>
-    /// Cells in the order one of their edges lies in, so those with an edge at a
-    /// place are found without looking through every cell of the page.
+    /// The cells of a page in the order one of their edges lies in, and along the same
+    /// edge in the order they start in. The few beside a stretch of an edge are found
+    /// without looking through every cell of the page, or of the column.
     /// </summary>
     private sealed class CellsByEdge
     {
-        private readonly double[] _edges;
-        private readonly int[] _cells;
+        private readonly (double Edge, double Start, double End, int Cell)[] _cells;
 
-        public CellsByEdge(IReadOnlyList<LayoutCell> cells, Func<BRect, double> edge)
+        // For each cell, the first one after it with another edge, and the furthest end
+        // of those before it with the same edge, its own included.
+        private readonly int[] _next;
+        private readonly double[] _reach;
+
+        /// <param name="cells">The page's cells.</param>
+        /// <param name="edge">Where the edge of a cell lies, and from where to where it runs.</param>
+        public CellsByEdge(IReadOnlyList<LayoutCell> cells, Func<BRect, (double Edge, double Start, double End)> edge)
         {
-            _edges = new double[cells.Count];
-            _cells = new int[cells.Count];
-            for (int i = 0; i < cells.Count; i++)
+            _cells = new (double, double, double, int)[cells.Count];
+            for (int i = 0; i < _cells.Length; i++)
             {
-                _edges[i] = edge(cells[i].Bounds);
-                _cells[i] = i;
+                (double at, double start, double end) = edge(cells[i].Bounds);
+                _cells[i] = (at, start, end, i);
             }
 
-            Array.Sort(_edges, _cells);
+            Array.Sort(_cells, static (a, b) => a.Edge != b.Edge ? a.Edge.CompareTo(b.Edge) : a.Start.CompareTo(b.Start));
+
+            _next = new int[_cells.Length];
+            _reach = new double[_cells.Length];
+            for (int first = 0; first < _cells.Length; first = _next[first])
+            {
+                int next = first + 1;
+                while (next < _cells.Length && _cells[next].Edge == _cells[first].Edge)
+                    next++;
+
+                double reach = double.NegativeInfinity;
+                for (int i = first; i < next; i++)
+                {
+                    if (_cells[i].End > reach)
+                        reach = _cells[i].End;
+                    _reach[i] = reach;
+                    _next[i] = next;
+                }
+            }
         }
 
-        /// <summary>The indices of the cells with their edge at <paramref name="at"/>, in no order.</summary>
-        public ReadOnlySpan<int> At(double at)
+        /// <summary>
+        /// Adds the cells other than <paramref name="cell"/> with their edge at
+        /// <paramref name="at"/> that lie along it between <paramref name="start"/> and
+        /// <paramref name="end"/>, each with the stretch it lies along, in no order.
+        /// </summary>
+        public void AddBeside(int cell, double at, double start, double end, List<(int Cell, double Start, double End)> found)
         {
             int first = 0;
-            int past = _edges.Length;
-            while (first < past)
+            for (int past = _cells.Length; first < past;)
             {
                 int middle = first + ((past - first) / 2);
-                if (_edges[middle] - at > -EdgeTolerance)
+                if (_cells[middle].Edge - at > -EdgeTolerance)
                     past = middle;
                 else
                     first = middle + 1;
             }
 
-            while (past < _edges.Length && _edges[past] - at < EdgeTolerance)
-                past++;
+            // Edges a hair apart are the same place too, so there can be more than one.
+            for (; first < _cells.Length && _cells[first].Edge - at < EdgeTolerance; first = _next[first])
+            {
+                int started = first;
+                for (int past = _next[first]; started < past;)
+                {
+                    int middle = started + ((past - started) / 2);
+                    if (_cells[middle].Start >= end)
+                        past = middle;
+                    else
+                        started = middle + 1;
+                }
 
-            return _cells.AsSpan(first, past - first);
+                // Back from the last that starts in time to where none reaches here.
+                for (int i = started - 1; i >= first && _reach[i] > start; i--)
+                {
+                    double from = Math.Max(start, _cells[i].Start);
+                    double to = Math.Min(end, _cells[i].End);
+                    if (_cells[i].Cell != cell && to > from + EdgeTolerance)
+                        found.Add((_cells[i].Cell, from, to));
+                }
+            }
         }
     }
 
