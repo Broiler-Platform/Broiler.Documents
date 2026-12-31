@@ -206,6 +206,22 @@ public abstract class DocumentInput : IDisposable
 
     protected virtual void Dispose(bool disposing) { }
 
+    // Reads forward until the buffer holds as many bytes as are wanted or the source
+    // ends. Only the probe prefix is ever held this way.
+    private static void ReadAhead(Stream source, ref byte[] buffer, ref int length, int wanted)
+    {
+        if (buffer.Length < wanted)
+            Array.Resize(ref buffer, wanted);
+
+        while (length < wanted)
+        {
+            int read = source.Read(buffer, length, wanted - length);
+            if (read == 0)
+                break;
+            length += read;
+        }
+    }
+
     private sealed class MemoryDocumentInput(ReadOnlyMemory<byte> bytes) : DocumentInput
     {
         public override long? KnownLength => bytes.Length;
@@ -254,30 +270,8 @@ public abstract class DocumentInput : IDisposable
 
         protected override ReadOnlyMemory<byte> PeekCore(int byteCount)
         {
-            EnsureBuffered(byteCount);
+            ReadAhead(source, ref _prefix, ref _prefixLength, checked(_prefixConsumed + byteCount));
             return _prefix.AsMemory(_prefixConsumed, Math.Min(byteCount, _prefixLength - _prefixConsumed));
-        }
-
-        // Buffers forward until the prefix holds `byteCount` unconsumed bytes or
-        // the source ends. Only the probe prefix is ever held this way.
-        private void EnsureBuffered(int byteCount)
-        {
-            int available = _prefixLength - _prefixConsumed;
-            if (available >= byteCount)
-                return;
-
-            int needed = byteCount - available;
-            if (_prefix.Length < _prefixLength + needed)
-                Array.Resize(ref _prefix, _prefixLength + needed);
-
-            while (needed > 0)
-            {
-                int read = source.Read(_prefix, _prefixLength, needed);
-                if (read == 0)
-                    break;
-                _prefixLength += read;
-                needed -= read;
-            }
         }
 
         protected override Stream OpenStreamCore()
@@ -515,6 +509,7 @@ public abstract class DocumentInput : IDisposable
 
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
+
     private sealed class SpoolingDocumentInput(Stream source, DocumentSpoolPolicy policy, bool leaveOpen) : DocumentInput
     {
         private byte[] _prefix = [];
@@ -570,27 +565,8 @@ public abstract class DocumentInput : IDisposable
                     return buf.AsMemory(0, read);
                 }
 
-                EnsurePrefixBuffered(byteCount);
+                ReadAhead(source, ref _prefix, ref _prefixLength, byteCount);
                 return _prefix.AsMemory(0, Math.Min(byteCount, _prefixLength));
-            }
-        }
-
-        private void EnsurePrefixBuffered(int byteCount)
-        {
-            if (_prefixLength >= byteCount)
-                return;
-
-            int needed = byteCount - _prefixLength;
-            if (_prefix.Length < _prefixLength + needed)
-                Array.Resize(ref _prefix, _prefixLength + needed);
-
-            while (needed > 0)
-            {
-                int read = source.Read(_prefix, _prefixLength, needed);
-                if (read == 0)
-                    break;
-                _prefixLength += read;
-                needed -= read;
             }
         }
 
@@ -605,257 +581,195 @@ public abstract class DocumentInput : IDisposable
                 ? TooLarge(maxBytes)
                 : new DocumentLimitExceededException($"The spooled document exceeded the quota of {policy.MaxSpoolBytes} bytes.");
 
-        private static int BoundedReadSize(int requested, long remaining) =>
-            remaining >= requested ? requested : (int)remaining + 1;
-
         internal void EnsureSpooled(long maxBytes = long.MaxValue)
         {
             lock (_syncLock)
             {
-                ThrowIfSpoolFailed();
-                if (_isSpooled)
+                if (!MustSpool(maxBytes))
                     return;
 
-                long byteLimit = Math.Min(maxBytes, policy.MaxSpoolBytes);
-                if (_prefixLength > byteLimit)
-                    throw SpoolLimitError(maxBytes);
-
-                using var memoryBuffer = new MemoryStream();
-                if (_prefixLength > 0)
-                    memoryBuffer.Write(_prefix, 0, _prefixLength);
-
-                long totalBytes = memoryBuffer.Length;
-
-                byte[] chunk = ArrayPool<byte>.Shared.Rent(81920);
-                string? tempFile = null;
-                FileStream? diskStream = null;
-
+                using var spool = new Spool(policy, _prefix.AsSpan(0, _prefixLength), maxBytes);
                 try
                 {
-                    if (policy.MemoryThresholdBytes == 0)
-                    {
-                        (tempFile, diskStream) = CreateSpoolFile(policy);
-                        if (memoryBuffer.Length > 0)
-                        {
-                            memoryBuffer.Position = 0;
-                            memoryBuffer.CopyTo(diskStream);
-                            memoryBuffer.SetLength(0);
-                        }
-                    }
-
                     while (true)
                     {
-                        if (diskStream is null)
-                        {
-                            if (totalBytes <= policy.MemoryThresholdBytes)
-                            {
-                                int toRead = (int)Math.Min(chunk.Length, (long)policy.MemoryThresholdBytes - totalBytes + 1);
-                                if (toRead <= 0) toRead = chunk.Length;
-                                int read = source.Read(chunk, 0, BoundedReadSize(toRead, byteLimit - totalBytes));
-                                if (read == 0)
-                                {
-                                    _memoryBytes = memoryBuffer.ToArray();
-                                    _spooledLength = _memoryBytes.Value.Length;
-                                    _isSpooled = true;
-                                    return;
-                                }
+                        if (spool.NeedsFile)
+                            spool.Memory.CopyTo(spool.StartFile());
 
-                                if (read > byteLimit - totalBytes)
-                                    throw SpoolLimitError(maxBytes);
-                                totalBytes += read;
+                        int read = source.Read(spool.Chunk, 0, spool.NextRead);
+                        if (read == 0)
+                            break;
 
-                                memoryBuffer.Write(chunk, 0, read);
-                                if (totalBytes > policy.MemoryThresholdBytes)
-                                {
-                                    (tempFile, diskStream) = CreateSpoolFile(policy);
-                                    memoryBuffer.Position = 0;
-                                    memoryBuffer.CopyTo(diskStream);
-                                    memoryBuffer.SetLength(0);
-                                }
-                            }
-                            else
-                            {
-                                (tempFile, diskStream) = CreateSpoolFile(policy);
-                                memoryBuffer.Position = 0;
-                                memoryBuffer.CopyTo(diskStream);
-                                memoryBuffer.SetLength(0);
-                            }
-                        }
+                        if (!spool.TryCount(read))
+                            throw SpoolLimitError(maxBytes);
+                        if (spool.File is null)
+                            spool.Memory.Write(spool.Chunk, 0, read);
                         else
-                        {
-                            int read = source.Read(chunk, 0, BoundedReadSize(chunk.Length, byteLimit - totalBytes));
-                            if (read == 0)
-                                break;
-
-                            if (read > byteLimit - totalBytes)
-                                throw SpoolLimitError(maxBytes);
-                            totalBytes += read;
-
-                            diskStream.Write(chunk, 0, read);
-                        }
+                            spool.File.Write(spool.Chunk, 0, read);
                     }
 
-                    if (diskStream is not null)
-                    {
-                        diskStream.Flush();
-                        diskStream.Dispose();
-                        diskStream = null;
-
-                        _spoolFilePath = tempFile;
-                        _spooledLength = totalBytes;
-                        _isSpooled = true;
-                    }
-                    else
-                    {
-                        _memoryBytes = memoryBuffer.ToArray();
-                        _spooledLength = _memoryBytes.Value.Length;
-                        _isSpooled = true;
-                    }
+                    spool.File?.Flush();
+                    spool.File?.Dispose();
+                    Keep(spool);
                 }
                 catch (Exception exception)
                 {
                     _spoolFailure = exception;
-                    try { diskStream?.Dispose(); } catch { }
-                    if (tempFile is not null)
-                    {
-                        try { File.Delete(tempFile); } catch { }
-                    }
+                    try { spool.File?.Dispose(); } catch { }
+                    spool.DeleteFile();
                     throw;
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(chunk);
                 }
             }
         }
 
+        // The loop above with its reads and writes awaited.
         internal async Task EnsureSpooledAsync(CancellationToken cancellationToken, long maxBytes = long.MaxValue)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            ThrowIfSpoolFailed();
-            if (_isSpooled)
+            if (!MustSpool(maxBytes))
                 return;
 
-            long byteLimit = Math.Min(maxBytes, policy.MaxSpoolBytes);
-            if (_prefixLength > byteLimit)
-                throw SpoolLimitError(maxBytes);
-
-            using var memoryBuffer = new MemoryStream();
-            if (_prefixLength > 0)
-                memoryBuffer.Write(_prefix, 0, _prefixLength);
-
-            long totalBytes = memoryBuffer.Length;
-
-            byte[] chunk = ArrayPool<byte>.Shared.Rent(81920);
-            string? tempFile = null;
-            FileStream? diskStream = null;
-
+            using var spool = new Spool(policy, _prefix.AsSpan(0, _prefixLength), maxBytes);
             try
             {
-                if (policy.MemoryThresholdBytes == 0)
-                {
-                    (tempFile, diskStream) = CreateSpoolFile(policy);
-                    if (memoryBuffer.Length > 0)
-                    {
-                        memoryBuffer.Position = 0;
-                        await memoryBuffer.CopyToAsync(diskStream, cancellationToken).ConfigureAwait(false);
-                        memoryBuffer.SetLength(0);
-                    }
-                }
-
                 while (true)
                 {
+                    if (spool.NeedsFile)
+                        await spool.Memory.CopyToAsync(spool.StartFile(), cancellationToken).ConfigureAwait(false);
+
                     cancellationToken.ThrowIfCancellationRequested();
+                    int read = await source.ReadAsync(spool.Chunk.AsMemory(0, spool.NextRead), cancellationToken).ConfigureAwait(false);
+                    if (read == 0)
+                        break;
 
-                    if (diskStream is null)
-                    {
-                        if (totalBytes <= policy.MemoryThresholdBytes)
-                        {
-                            int toRead = (int)Math.Min(chunk.Length, (long)policy.MemoryThresholdBytes - totalBytes + 1);
-                            if (toRead <= 0) toRead = chunk.Length;
-                            int count = BoundedReadSize(toRead, byteLimit - totalBytes);
-                            int read = await source.ReadAsync(chunk.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
-                            if (read == 0)
-                            {
-                                _memoryBytes = memoryBuffer.ToArray();
-                                _spooledLength = _memoryBytes.Value.Length;
-                                _isSpooled = true;
-                                return;
-                            }
-
-                            if (read > byteLimit - totalBytes)
-                                throw SpoolLimitError(maxBytes);
-                            totalBytes += read;
-
-                            memoryBuffer.Write(chunk, 0, read);
-                            if (totalBytes > policy.MemoryThresholdBytes)
-                            {
-                                (tempFile, diskStream) = CreateSpoolFile(policy);
-                                memoryBuffer.Position = 0;
-                                await memoryBuffer.CopyToAsync(diskStream, cancellationToken).ConfigureAwait(false);
-                                memoryBuffer.SetLength(0);
-                            }
-                        }
-                        else
-                        {
-                            (tempFile, diskStream) = CreateSpoolFile(policy);
-                            memoryBuffer.Position = 0;
-                            await memoryBuffer.CopyToAsync(diskStream, cancellationToken).ConfigureAwait(false);
-                            memoryBuffer.SetLength(0);
-                        }
-                    }
+                    if (!spool.TryCount(read))
+                        throw SpoolLimitError(maxBytes);
+                    if (spool.File is null)
+                        spool.Memory.Write(spool.Chunk, 0, read);
                     else
-                    {
-                        int count = BoundedReadSize(chunk.Length, byteLimit - totalBytes);
-                        int read = await source.ReadAsync(chunk.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
-                        if (read == 0)
-                            break;
-
-                        if (read > byteLimit - totalBytes)
-                            throw SpoolLimitError(maxBytes);
-                        totalBytes += read;
-
-                        await diskStream.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                    }
+                        await spool.File.WriteAsync(spool.Chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                 }
 
-                if (diskStream is not null)
+                if (spool.File is not null)
                 {
-                    await diskStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                    await diskStream.DisposeAsync().ConfigureAwait(false);
-                    diskStream = null;
+                    await spool.File.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    await spool.File.DisposeAsync().ConfigureAwait(false);
+                }
 
-                    _spoolFilePath = tempFile;
-                    _spooledLength = totalBytes;
-                    _isSpooled = true;
-                }
-                else
-                {
-                    _memoryBytes = memoryBuffer.ToArray();
-                    _spooledLength = _memoryBytes.Value.Length;
-                    _isSpooled = true;
-                }
+                Keep(spool);
             }
             catch (Exception exception)
             {
                 _spoolFailure = exception;
-                if (diskStream is not null)
+                if (spool.File is not null)
                 {
-                    try { await diskStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                    try { await spool.File.DisposeAsync().ConfigureAwait(false); } catch { }
                 }
-                if (tempFile is not null)
-                {
-                    try { File.Delete(tempFile); } catch { }
-                }
+
+                spool.DeleteFile();
                 throw;
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(chunk);
             }
         }
 
-        private static (string Path, FileStream Stream) CreateSpoolFile(DocumentSpoolPolicy policy)
+        // Whether the source is still to be read. It cannot be after a failure, and
+        // need not be when what was peeked at is already too much.
+        private bool MustSpool(long maxBytes)
+        {
+            ThrowIfSpoolFailed();
+            if (_isSpooled)
+                return false;
+            if (_prefixLength > Math.Min(maxBytes, policy.MaxSpoolBytes))
+                throw SpoolLimitError(maxBytes);
+            return true;
+        }
+
+        private void Keep(Spool spool)
+        {
+            if (spool.File is null)
+                _memoryBytes = spool.Memory.ToArray();
+            _spoolFilePath = spool.File?.Name;
+            _spooledLength = spool.Length;
+            _isSpooled = true;
+        }
+
+        /// <summary>
+        /// What has been read of a source: held in memory as far as the policy's
+        /// threshold, and in a file of the policy's directory from there on. It keeps
+        /// count and reads and writes nothing of the source itself, so the loop that
+        /// blocks and the one that awaits can both use it.
+        /// </summary>
+        private sealed class Spool : IDisposable
+        {
+            private readonly DocumentSpoolPolicy _policy;
+            private readonly long _byteLimit;
+
+            public Spool(DocumentSpoolPolicy policy, ReadOnlySpan<byte> prefix, long maxBytes)
+            {
+                _policy = policy;
+                _byteLimit = Math.Min(maxBytes, policy.MaxSpoolBytes);
+                Memory.Write(prefix);
+                Length = prefix.Length;
+            }
+
+            public MemoryStream Memory { get; } = new();
+
+            /// <summary>The file, once there is more than the memory may hold.</summary>
+            public FileStream? File { get; private set; }
+
+            public byte[] Chunk { get; } = ArrayPool<byte>.Shared.Rent(81920);
+
+            public long Length { get; private set; }
+
+            public bool NeedsFile => File is null && (_policy.MemoryThresholdBytes == 0 || Length > _policy.MemoryThresholdBytes);
+
+            /// <summary>
+            /// How much to read next. One byte past the threshold or the limit is enough
+            /// to tell that the source goes past it.
+            /// </summary>
+            public int NextRead
+            {
+                get
+                {
+                    long room = _byteLimit - Length;
+                    if (File is null)
+                        room = Math.Min(room, _policy.MemoryThresholdBytes - Length);
+                    return room < Chunk.Length ? (int)room + 1 : Chunk.Length;
+                }
+            }
+
+            /// <summary>Starts the file, and winds the memory back for what it holds to be copied there.</summary>
+            public FileStream StartFile()
+            {
+                Memory.Position = 0;
+                return File = CreateSpoolFile(_policy);
+            }
+
+            /// <summary>Counts what was read, or returns false when it is more than the limit lets in.</summary>
+            public bool TryCount(int read)
+            {
+                if (read > _byteLimit - Length)
+                    return false;
+
+                Length += read;
+                return true;
+            }
+
+            public void DeleteFile()
+            {
+                if (File is not null)
+                {
+                    try { System.IO.File.Delete(File.Name); } catch { }
+                }
+            }
+
+            public void Dispose()
+            {
+                Memory.Dispose();
+                ArrayPool<byte>.Shared.Return(Chunk);
+            }
+        }
+
+        private static FileStream CreateSpoolFile(DocumentSpoolPolicy policy)
         {
             string fileName = $"{policy.FilePrefix}{Environment.ProcessId}-{Guid.NewGuid():N}.spool";
             string path = Path.Combine(policy.DirectoryPath, fileName);
@@ -876,7 +790,7 @@ public abstract class DocumentInput : IDisposable
                 try { File.SetAttributes(path, FileAttributes.Temporary); } catch { }
             }
 
-            return (path, stream);
+            return stream;
         }
 
         protected override Stream OpenStreamCore()
@@ -935,5 +849,4 @@ public abstract class DocumentInput : IDisposable
             }
         }
     }
-
 }

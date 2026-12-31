@@ -272,6 +272,25 @@ public sealed class DocumentSpoolingTests : IDisposable
         Assert.Empty(files);
     }
 
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(0, 10)]
+    [InlineData(100, 0)]
+    [InlineData(1_000_000, 10)]
+    public async Task An_Unlimited_Quota_Lets_The_Whole_Source_In(int memoryThreshold, int peeked)
+    {
+        byte[] data = GenerateBytes(200_000);
+        var policy = new DocumentSpoolPolicy(_spoolDir, long.MaxValue, memoryThreshold);
+
+        using DocumentInput blocking = DocumentInput.SpoolFromStream(new ForwardOnlyStream(data), policy);
+        Assert.Equal(peeked, blocking.Peek(peeked).Length);
+        Assert.Equal(data, blocking.Materialize(long.MaxValue).ToArray());
+
+        CancellationToken cancellation = TestContext.Current.CancellationToken;
+        using DocumentInput awaited = await DocumentInput.SpoolFromStreamAsync(new ForwardOnlyStream(data), policy, cancellationToken: cancellation);
+        Assert.Equal(data, (await awaited.MaterializeAsync(long.MaxValue, cancellation)).ToArray());
+    }
+
     [Fact]
     public void Peek_Before_OpenStream_Only_Buffers_Probe_Prefix()
     {
