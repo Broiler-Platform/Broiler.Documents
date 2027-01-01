@@ -231,7 +231,6 @@ public sealed class LayoutLine : IPaginatedLineArtifact
     /// <summary>The column/cell text width before paragraph indents.</summary>
     internal double TextAreaWidth { get; set; }
 
-    /// <summary>Moves every piece of the line <paramref name="dx"/> points across, into another text column.</summary>
     /// <summary>
     /// The colour the line's paragraph is shaded with, or <see cref="BColor.Empty"/>
     /// for none; see <see cref="ParagraphStyle.Background"/>.
@@ -273,6 +272,7 @@ public sealed class LayoutLine : IPaginatedLineArtifact
 
     internal void InsertPiece(int index, LayoutPiece piece) => _pieces.Insert(index, piece);
 
+    /// <summary>Moves every piece of the line <paramref name="dx"/> points across, into another text column.</summary>
     internal void Shift(double dx)
     {
         if (dx == 0)
@@ -290,7 +290,6 @@ public sealed class LayoutLine : IPaginatedLineArtifact
     }
 }
 
-/// <summary>One rendered page.</summary>
 /// <summary>
 /// A floating shape placed on a page: its box in page points, how it is painted,
 /// and any text or picture it carries.
@@ -420,6 +419,7 @@ public sealed class LayoutFloatingTable(
     public bool AllowOverlap { get; } = allowOverlap;
 }
 
+/// <summary>One rendered page.</summary>
 public sealed class LayoutPage : IPaginatedPageArtifact
 {
     /// <summary>Vertical rules between text columns, in page coordinates.</summary>

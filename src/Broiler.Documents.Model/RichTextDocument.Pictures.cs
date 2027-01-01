@@ -147,7 +147,8 @@ public sealed partial class RichTextDocument
         }
     }
 
-    private static IReadOnlyList<T> MapItems<T>(IReadOnlyList<T> source, Func<T, T> map) where T : class
+    /// <summary>The items as <paramref name="map"/> gives them, or the list itself where it gives each back as it was.</summary>
+    internal static IReadOnlyList<T> MapItems<T>(IReadOnlyList<T> source, Func<T, T> map) where T : class
     {
         T[]? updated = null;
         for (int index = 0; index < source.Count; index++)

@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
-using System.Text;
 using Broiler.Documents.Model;
 using Broiler.Documents.Model.Text;
 using Broiler.Graphics.Color;
@@ -290,18 +289,6 @@ public sealed partial class DocumentLayout
         return digit ? 3 : 0;
     }
 
-    /// <summary>
-    /// Puts a drop cap's pieces on the first line of its paragraph, left of
-    /// where that line's text starts and lowered to the baseline of the last
-    /// line the drop spans, as LibreOffice and Word set one.
-    /// </summary>
-    /// <remarks>
-    /// The pieces join the first line after it has been measured, so the drop
-    /// makes no line taller; the lines beside it were already narrowed by
-    /// <paramref name="indent"/>. A paragraph with fewer lines than the drop
-    /// spans is made as tall as the lines it would have had, so the drop does
-    /// not run into the paragraph below.
-    /// </remarks>
     /// <summary>The style of the run holding <paramref name="offset"/>, or the paragraph mark's past the text.</summary>
     private static InlineStyle RunStyleAt(RichTextParagraph paragraph, int offset)
     {
@@ -319,6 +306,18 @@ public sealed partial class DocumentLayout
         return paragraph.MarkStyle;
     }
 
+    /// <summary>
+    /// Puts a drop cap's pieces on the first line of its paragraph, left of
+    /// where that line's text starts and lowered to the baseline of the last
+    /// line the drop spans, as LibreOffice and Word set one.
+    /// </summary>
+    /// <remarks>
+    /// The pieces join the first line after it has been measured, so the drop
+    /// makes no line taller; the lines beside it were already narrowed by
+    /// <paramref name="indent"/>. A paragraph with fewer lines than the drop
+    /// spans is made as tall as the lines it would have had, so the drop does
+    /// not run into the paragraph below.
+    /// </remarks>
     private static void PlaceDropCap(List<LayoutPiece> pieces, DropCap dropCap, int spanned, double indent, List<LayoutLine> lines,
         double firstTextLeft)
     {
@@ -601,35 +600,33 @@ public sealed partial class DocumentLayout
         int offset = 0;
         int nextSlot = 0;
 
-        foreach ((StyleRun run, bool eastAsian) in ScriptRuns(paragraph))
+        foreach ((int run, int runLength, bool eastAsian) in ScriptRuns(paragraph))
         {
             _cancellationToken.ThrowIfCancellationRequested();
             // Only the text from start to end: a drop cap's characters are
             // tokens of their own, and the rest of the paragraph is wrapped
             // without them.
-            int from = Math.Max(offset, start);
-            int length = Math.Min(Math.Min(run.Length, Math.Max(0, paragraph.Length - offset)), end - offset) - (from - offset);
+            int runStart = Math.Max(offset, start);
+            int length = Math.Min(Math.Min(runLength, Math.Max(0, paragraph.Length - offset)), end - offset) - (runStart - offset);
+            offset += runLength;
             if (length <= 0)
-            {
-                offset += run.Length;
                 continue;
-            }
 
-            string text = paragraph.Text.Substring(from, length);
-            int runStart = from;
-            offset += run.Length;
             AddSlotsBefore(runStart);
-            if (run.Style.Hidden)
+            InlineStyle style = paragraph.Runs[run].Style;
+            if (style.Hidden)
                 continue;
+            if (eastAsian)
+                style = style with { FontFamily = style.EastAsianFontFamily };
 
             // A citation is its note's label, raised and smaller, and part of
             // the word it follows: no line breaks between "text" and its "1".
-            if (run.Style.Note is DocumentNote note)
+            if (style.Note is DocumentNote note)
             {
                 word ??= LayoutToken.Empty();
                 for (int i = 0; i < length; i++)
                 {
-                    LayoutPiece citation = MakeCitationPiece(note, run.Style);
+                    LayoutPiece citation = MakeCitationPiece(note, style);
                     citation.SourceOffset = runStart + i;
                     MapAtomic(citation, runStart + i);
                     word.Add(citation);
@@ -639,7 +636,8 @@ public sealed partial class DocumentLayout
 
             // Each piece notes where its text starts in the paragraph's.
             int at = runStart;
-            foreach ((string fragment, bool whitespace, bool image, bool tab, bool forcedBreak) in Fragments(text, run.Style))
+            foreach ((string fragment, bool whitespace, bool image, bool tab, bool forcedBreak) in
+                Fragments(paragraph.Text, runStart, runStart + length, style.IsImage))
             {
                 _cancellationToken.ThrowIfCancellationRequested();
                 int fragmentStart = at;
@@ -659,7 +657,7 @@ public sealed partial class DocumentLayout
 
                 if (image)
                 {
-                    LayoutPiece piece = MakeImagePiece(run.Style);
+                    LayoutPiece piece = MakeImagePiece(style);
                     piece.SourceOffset = fragmentStart;
                     MapAtomic(piece, fragmentStart);
                     word ??= LayoutToken.Empty();
@@ -677,7 +675,7 @@ public sealed partial class DocumentLayout
                         word = null;
                     }
 
-                    LayoutPiece tabPiece = MakeTabPiece(run.Style);
+                    LayoutPiece tabPiece = MakeTabPiece(style);
                     tabPiece.SourceOffset = fragmentStart;
                     MapAtomic(tabPiece, fragmentStart);
                     tokens.Add(LayoutToken.Single(tabPiece, isWhitespace: true));
@@ -692,8 +690,8 @@ public sealed partial class DocumentLayout
                         word = null;
                     }
 
-                    LayoutPiece hold = MakeTextPiece(string.Empty, run.Style, _settings.DecorateLinks);
-                    LayoutPiece hyphen = MakeTextPiece("-", run.Style, _settings.DecorateLinks);
+                    LayoutPiece hold = MakeTextPiece(string.Empty, style, _settings.DecorateLinks);
+                    LayoutPiece hyphen = MakeTextPiece("-", style, _settings.DecorateLinks);
                     hold.SourceOffset = fragmentStart;
                     hyphen.SourceOffset = fragmentStart;
                     MapAtomic(hold, fragmentStart);
@@ -711,9 +709,9 @@ public sealed partial class DocumentLayout
                     }
 
                     LayoutToken space = LayoutToken.Empty(isWhitespace: true);
-                    foreach (var (piece, startInFragment, inputLength) in MakePieces(fragment, run.Style))
+                    foreach (var (piece, startInFragment, inputLength) in MakePieces(fragment, style))
                     {
-                        piece.Width += SpaceRunExtraWidth(piece.Text, run.Style, piece.Font.Size);
+                        piece.Width += SpaceRunExtraWidth(piece.Text, style, piece.Font.Size);
                         piece.EastAsianFont = eastAsian;
                         piece.SourceOffset = fragmentStart;
                         MapText(piece, fragmentStart + startInFragment, inputLength);
@@ -726,10 +724,10 @@ public sealed partial class DocumentLayout
 
                 word ??= LayoutToken.Empty();
                 int pieceStart = fragmentStart;
-                string display = run.Style.Capitalization == TextCapitalization.Capitalize
-                    ? CapitalizeWordStarts(fragment, paragraph.Text, fragmentStart, CasingCulture(run.Style.Language))
+                string display = style.Capitalization == TextCapitalization.Capitalize
+                    ? CapitalizeWordStarts(fragment, paragraph.Text, fragmentStart, CasingCulture(style.Language))
                     : fragment;
-                foreach (var (piece, startInFragment, inputLength) in MakePieces(display, run.Style))
+                foreach (var (piece, startInFragment, inputLength) in MakePieces(display, style))
                 {
                     piece.EastAsianFont = eastAsian;
                     piece.SourceOffset = pieceStart;
@@ -780,42 +778,43 @@ public sealed partial class DocumentLayout
     }
 
     /// <summary>
-    /// The paragraph's runs, with each run that states an East Asian font
-    /// split where Writer's script portions change, and its Asian parts set in
-    /// that font (<see cref="WriterScript"/>). Writer measures and draws each
-    /// portion in its script's font, so a CJK character is as wide as the East
-    /// Asian font makes it and is drawn from it, whatever the Latin font is.
+    /// The paragraph's runs, by index and length, with each run that states an
+    /// East Asian font split where Writer's script portions change, its Asian
+    /// parts to be set in that font (<see cref="WriterScript"/>). Writer measures
+    /// and draws each portion in its script's font, so a CJK character is as wide
+    /// as the East Asian font makes it and is drawn from it, whatever the Latin
+    /// font is.
     /// </summary>
-    private static IEnumerable<(StyleRun Run, bool EastAsian)> ScriptRuns(RichTextParagraph paragraph)
+    private static IEnumerable<(int Run, int Length, bool EastAsian)> ScriptRuns(RichTextParagraph paragraph)
     {
         bool[]? asian = null;
         int offset = 0;
-        foreach (StyleRun run in paragraph.Runs)
+        for (int run = 0; run < paragraph.Runs.Count; run++)
         {
             int start = offset;
-            offset += run.Length;
-            InlineStyle style = run.Style;
+            offset += paragraph.Runs[run].Length;
             int end = Math.Min(offset, paragraph.Length);
-            if (string.IsNullOrEmpty(style.EastAsianFontFamily) || style.Image is not null || style.Note is not null ||
-                style.IsSymbolCharacter || end <= start || !WriterScript.HasAsian(paragraph.Text[start..end]))
+            if (end <= start || !HasAsianText(paragraph.Runs[run].Style, paragraph.Text.AsSpan(start, end - start)))
             {
-                yield return (run, false);
+                yield return (run, offset - start, false);
                 continue;
             }
 
             asian ??= WriterScript.EastAsianPositions(paragraph.Text);
-            InlineStyle eastAsianStyle = style with { FontFamily = style.EastAsianFontFamily };
             int from = start;
             for (int i = start + 1; i <= end; i++)
             {
                 if (i < end && asian[i] == asian[from])
                     continue;
                 // The run's last piece keeps whatever it covers past the text.
-                int length = i == end ? offset - from : i - from;
-                yield return asian[from] ? (new StyleRun(length, eastAsianStyle), true) : (new StyleRun(length, style), false);
+                yield return (run, i == end ? offset - from : i - from, asian[from]);
                 from = i;
             }
         }
+
+        static bool HasAsianText(in InlineStyle style, ReadOnlySpan<char> text) =>
+            !string.IsNullOrEmpty(style.EastAsianFontFamily) && style.Image is null && style.Note is null &&
+            !style.IsSymbolCharacter && WriterScript.HasAsian(text);
     }
 
     /// <summary>
@@ -824,87 +823,72 @@ public sealed partial class DocumentLayout
     /// (<see cref="DocumentStyleDefaults.WidensSpaceRuns"/>). The space is still
     /// drawn as the font's; the gap after it is what grows.
     /// </summary>
-    private double SpaceRunExtraWidth(string text, InlineStyle style, double fontSize) =>
+    private double SpaceRunExtraWidth(string text, in InlineStyle style, double fontSize) =>
         _styleDefaults.SpaceRunExtraWidth(text, _styleDefaults.FontFamilyOf(style), fontSize);
 
-    /// <summary>Splits run text into whitespace runs, tabs, image placeholders, and words.</summary>
-    private IEnumerable<Fragment> Fragments(string text, InlineStyle style)
+    /// <summary>
+    /// Splits a run's text, from <paramref name="from"/> to <paramref name="to"/> of
+    /// the paragraph's, into whitespace runs, tabs, image placeholders, and words.
+    /// </summary>
+    private IEnumerable<Fragment> Fragments(string text, int from, int to, bool isImage)
     {
-        var builder = new StringBuilder();
-        bool? whitespace = null;
-        int scanned = 0;
-
-        foreach (char character in text)
+        int start = from;
+        bool whitespace = false;
+        for (int i = from; i < to; i++)
         {
-            if ((scanned++ & 1023) == 0)
+            if (((i - from) & 1023) == 0)
                 _cancellationToken.ThrowIfCancellationRequested();
-            // A forced line break is not whitespace and not a word: it is an
-            // instruction about where the line ends. It has to be pulled out here,
-            // before the whitespace test below, because char.IsWhiteSpace is true
-            // for U+2028 - which is how a break spent this engine's whole life
-            // arriving as an ordinary space and reflowing the address block it was
-            // written to hold apart.
-            if (character == ForcedLineBreak)
+
+            char character = text[i];
+            if (StandingAlone(character, isImage) is Fragment alone)
             {
-                if (builder.Length > 0)
-                {
-                    yield return new Fragment(builder.ToString(), whitespace ?? false, false, false, false);
-                    builder.Clear();
-                }
-
-                whitespace = null;
-                yield return new Fragment(string.Empty, Whitespace: false, Image: false, Tab: false, Break: true);
-                continue;
-            }
-
-            // A tab is neither a word nor part of a whitespace run: how wide it is
-            // depends on where along its line it falls, so it stands alone, the way
-            // an image placeholder does.
-            bool isTab = character == '\t';
-            if (isTab || (character == InlineImage.Placeholder && style.IsImage))
-            {
-                if (builder.Length > 0)
-                {
-                    yield return new Fragment(builder.ToString(), whitespace ?? false, false, false, false);
-                    builder.Clear();
-                }
-
-                whitespace = null;
-                yield return isTab
-                    ? new Fragment(string.Empty, Whitespace: true, Image: false, Tab: true, Break: false)
-                    : new Fragment(string.Empty, Whitespace: false, Image: true, Tab: false, Break: false);
-                continue;
-            }
-
-            // A soft hyphen stands alone: it draws nothing where its line goes
-            // on, and a hyphen where the line breaks at it (LineWrapper).
-            if (character == UnicodeBoundaryClassifier.SoftHyphen)
-            {
-                if (builder.Length > 0)
-                {
-                    yield return new Fragment(builder.ToString(), whitespace ?? false, false, false, false);
-                    builder.Clear();
-                }
-
-                whitespace = null;
-                yield return new Fragment(SoftHyphenText, Whitespace: true, Image: false, Tab: false, Break: false);
+                if (i > start)
+                    yield return Stretch(start, i, whitespace);
+                yield return alone;
+                start = i + 1;
                 continue;
             }
 
             bool isSpace = UnicodeBoundaryClassifier.IsBreakableWhitespace(character);
-            if (whitespace is not null && isSpace != whitespace)
+            if (i > start && isSpace != whitespace)
             {
-                yield return new Fragment(builder.ToString(), whitespace.Value, false, false, false);
-                builder.Clear();
+                yield return Stretch(start, i, whitespace);
+                start = i;
             }
 
             whitespace = isSpace;
-            builder.Append(character);
         }
 
-        if (builder.Length > 0)
-            yield return new Fragment(builder.ToString(), whitespace ?? false, false, false, false);
+        if (to > start)
+            yield return Stretch(start, to, whitespace);
+
+        // Most gaps are one space, which needs no string of its own.
+        Fragment Stretch(int first, int end, bool space) =>
+            new(end - first == 1 && text[first] == ' ' ? " " : text[first..end], space, false, false, false);
     }
+
+    /// <summary>The fragment a character makes by itself, or null for one that is part of a word or a gap.</summary>
+    private static Fragment? StandingAlone(char character, bool isImage) => character switch
+    {
+        // A forced line break is not whitespace and not a word: it is an
+        // instruction about where the line ends. It has to be pulled out here,
+        // before the whitespace test, because char.IsWhiteSpace is true for
+        // U+2028 - which is how a break spent this engine's whole life arriving
+        // as an ordinary space and reflowing the address block it was written to
+        // hold apart.
+        ForcedLineBreak => new Fragment(string.Empty, Whitespace: false, Image: false, Tab: false, Break: true),
+
+        // A tab is neither a word nor part of a whitespace run: how wide it is
+        // depends on where along its line it falls, so it stands alone, the way
+        // an image placeholder does.
+        '\t' => new Fragment(string.Empty, Whitespace: true, Image: false, Tab: true, Break: false),
+        InlineImage.Placeholder when isImage => new Fragment(string.Empty, Whitespace: false, Image: true, Tab: false, Break: false),
+
+        // A soft hyphen draws nothing where its line goes on, and a hyphen where
+        // the line breaks at it (LineWrapper).
+        UnicodeBoundaryClassifier.SoftHyphen => new Fragment(SoftHyphenText, Whitespace: true, Image: false, Tab: false, Break: false),
+        _ => null,
+    };
 
     private readonly record struct Fragment(string Text, bool Whitespace, bool Image, bool Tab, bool Break);
 
@@ -915,27 +899,27 @@ public sealed partial class DocumentLayout
     /// two sizes and therefore more than one. The list is reused: read it before
     /// the next call.
     /// </summary>
-    private List<(LayoutPiece Piece, int Start, int Length)> MakePieces(string text, InlineStyle style)
+    private List<(LayoutPiece Piece, int Start, int Length)> MakePieces(string text, in InlineStyle style)
     {
-        List<(LayoutPiece Piece, int Start, int Length)> pieces = _pieceBuffer;
-        pieces.Clear();
-
         // Text set in Symbol is drawn as the characters it stands for, in the
         // document's own face, as LibreOffice draws it where Symbol is replaced.
         if (SymbolFontText.IsSymbolFamily(style.FontFamily))
-        {
-            text = SymbolFontText.Recode(text);
-            style = style with { FontFamily = null };
-        }
-        else if (style.IsSymbolCharacter && _settings.TextMeasurer is Fonts.PaginationFontAdapter fonts &&
-                 !fonts.HasFace(style.FontFamily))
-        {
-            // A symbol character in a font there is no face for is drawn in
-            // the default serif face, as LibreOffice replaces a symbol font
-            // it lacks (InlineStyle.IsSymbolCharacter).
-            style = style with { FontFamily = SymbolFallbackFamily };
-        }
+            return CasedPieces(SymbolFontText.Recode(text), style with { FontFamily = null });
 
+        // A symbol character in a font there is no face for is drawn in the
+        // default serif face, as LibreOffice replaces a symbol font it lacks
+        // (InlineStyle.IsSymbolCharacter).
+        if (style.IsSymbolCharacter && _settings.TextMeasurer is Fonts.PaginationFontAdapter fonts &&
+            !fonts.HasFace(style.FontFamily))
+            return CasedPieces(text, style with { FontFamily = SymbolFallbackFamily });
+
+        return CasedPieces(text, style);
+    }
+
+    private List<(LayoutPiece Piece, int Start, int Length)> CasedPieces(string text, in InlineStyle style)
+    {
+        List<(LayoutPiece Piece, int Start, int Length)> pieces = _pieceBuffer;
+        pieces.Clear();
         if (style.Capitalization != TextCapitalization.SmallCaps)
         {
             pieces.Add((MakeTextPiece(Transform(text, style), style, _settings.DecorateLinks), 0, text.Length));
@@ -966,10 +950,19 @@ public sealed partial class DocumentLayout
         return pieces;
     }
 
-    private LayoutPiece MakeTextPiece(string text, InlineStyle style, bool decorateLink, double sizeScale = 1.0)
+    private LayoutPiece MakeTextPiece(string text, in InlineStyle style, bool decorateLink, double sizeScale = 1.0)
     {
-        bool revised = _revisions.Shows && style.Revision is not null;
-        style = _revisions.Decorate(style, out bool doubled);
+        if (!_revisions.Shows || style.Revision is null)
+            return MakeUnrevisedPiece(text, style, decorateLink, sizeScale);
+
+        LayoutPiece piece = MakeUnrevisedPiece(text, _revisions.Decorate(style, out bool doubled), decorateLink, sizeScale);
+        piece.Revised = true;
+        piece.Doubled = doubled;
+        return piece;
+    }
+
+    private LayoutPiece MakeUnrevisedPiece(string text, in InlineStyle style, bool decorateLink, double sizeScale)
+    {
         BaselineShift? shift = style.Shift is { IsNone: false } stated ? stated : null;
         BFontStyle font = FontFor(style, sizeScale * (shift?.Scale ?? 1));
         BColor color = LayoutColors.Or(style.Foreground, _settings.DefaultForeground);
@@ -989,10 +982,9 @@ public sealed partial class DocumentLayout
 
         // Shearing is a fallback for a family with no designed italic face. It
         // does not change the advance, so nothing in the layout moves either way.
-        bool italicFaceAvailable = _settings.TextMeasurer is not null
+        bool oblique = style.Italic && _settings.SynthesizeItalic && !(_settings.TextMeasurer is not null
             ? _settings.TextMeasurer.HasItalicFace(font.FamilyName)
-            : (_settings.ItalicFaceAvailable?.Invoke(font.FamilyName) ?? false);
-        bool oblique = style.Italic && _settings.SynthesizeItalic && !italicFaceAvailable;
+            : _settings.ItalicFaceAvailable?.Invoke(font.FamilyName) ?? false);
 
         double rise = 0;
         if (shift is BaselineShift moved)
@@ -1016,8 +1008,6 @@ public sealed partial class DocumentLayout
             width, ascent, descent, oblique: oblique, lineGap: lineGap)
         {
             Rise = rise,
-            Revised = revised,
-            Doubled = doubled,
         };
     }
 
@@ -1025,7 +1015,7 @@ public sealed partial class DocumentLayout
     /// A note's citation: its label at <see cref="CitationScale"/> of the run's
     /// size, its baseline <see cref="CitationRise"/> of that size above the line's.
     /// </summary>
-    private LayoutPiece MakeCitationPiece(DocumentNote note, InlineStyle style)
+    private LayoutPiece MakeCitationPiece(DocumentNote note, in InlineStyle style)
     {
         InlineStyle plain = style with { Note = null, Image = null, Shift = null };
         LayoutPiece small = MakeTextPiece(_noteLabels.Label(note), plain, _settings.DecorateLinks, CitationScale);
@@ -1046,7 +1036,7 @@ public sealed partial class DocumentLayout
     /// on is as tall as the run and any highlight behind it is the run's colour.
     /// Wrapping fills the width in once it knows where the tab starts.
     /// </summary>
-    private LayoutPiece MakeTabPiece(InlineStyle style)
+    private LayoutPiece MakeTabPiece(in InlineStyle style)
     {
         BFontStyle font = FontFor(style);
         var (ascent, descent, lineGap) = VerticalMetrics(font);
@@ -1105,6 +1095,13 @@ public sealed partial class DocumentLayout
     }
 
     private (double Ascent, double Descent, double LineGap) VerticalMetrics(BFontStyle font)
+    {
+        if (!ReferenceEquals(font, _measuredFont))
+            (_measuredFont, _measuredMetrics) = (font, MeasureVerticalMetrics(font));
+        return _measuredMetrics;
+    }
+
+    private (double Ascent, double Descent, double LineGap) MeasureVerticalMetrics(BFontStyle font)
     {
         double lineGap = _settings.FontLineGap?.Invoke(font) is double gap && double.IsFinite(gap) && gap >= 0
             ? gap
@@ -1198,7 +1195,7 @@ public sealed partial class DocumentLayout
         return null;
     }
 
-    private LayoutPiece MakeImagePiece(InlineStyle style)
+    private LayoutPiece MakeImagePiece(in InlineStyle style)
     {
         InlineImage image = style.Image!;
         (double width, double height) = _images.MeasurePoints(image);
@@ -1215,19 +1212,26 @@ public sealed partial class DocumentLayout
         };
     }
 
-    private BFontStyle FontFor(InlineStyle style, double sizeScale = 1.0)
+    private BFontStyle FontFor(in InlineStyle style, double sizeScale = 1.0)
     {
         double size = style.FontSize is > 0 ? style.FontSize.Value : _settings.DefaultFontSizePoints;
         string family = string.IsNullOrWhiteSpace(style.FontFamily)
             ? _settings.DefaultFontFamily
             : style.FontFamily!;
 
-        return new BFontStyle(
-            family,
-            Math.Max(1.0, size * sizeScale),
-            style.Bold ? BFontWeight.Bold : BFontWeight.Normal,
-            style.Italic ? BFontSlant.Italic : BFontSlant.Normal);
+        size = Math.Max(1.0, size * sizeScale);
+        BFontWeight weight = style.Bold ? BFontWeight.Bold : BFontWeight.Normal;
+        BFontSlant slant = style.Italic ? BFontSlant.Italic : BFontSlant.Normal;
+        if (_font is not BFontStyle last || last.Size != size || last.Weight != weight || last.Slant != slant || last.FamilyName != family)
+            _font = new BFontStyle(family, size, weight, slant);
+        return _font;
     }
+
+    // The font asked for last and the one measured last. The words of a run are
+    // set in one font, so they share it and measure it once.
+    private BFontStyle? _font;
+    private BFontStyle? _measuredFont;
+    private (double Ascent, double Descent, double LineGap) _measuredMetrics;
 
     private static string CapitalizeWordStarts(string fragment, string source, int sourceOffset, CultureInfo culture)
     {
@@ -1257,7 +1261,7 @@ public sealed partial class DocumentLayout
         }
     }
 
-    private static string Transform(string text, InlineStyle style) => style.Capitalization switch
+    private static string Transform(string text, in InlineStyle style) => style.Capitalization switch
     {
         TextCapitalization.AllCaps => text.ToUpper(CasingCulture(style.Language)),
         TextCapitalization.Lowercase => text.ToLower(CasingCulture(style.Language)),

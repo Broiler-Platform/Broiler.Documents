@@ -28,23 +28,26 @@ internal sealed class LayoutSourceMap(IDocumentTextMeasurer? measurer, LayoutSou
         int end = offset + length;
         int first = Array.BinarySearch(starts, offset);
         if (first < 0) first = Math.Max(0, ~first - 1);
-        var spans = new List<Span>();
-        for (int i = first; i < starts.Length && starts[i] < end; i++)
+        int past = first;
+        while (past < starts.Length && starts[past] < end)
+            past++;
+        var spans = new Span[past - first];
+        for (int i = first; i < past; i++)
         {
             int start = starts[i];
             int next = i + 1 < starts.Length ? starts[i + 1] : paragraphLength;
-            spans.Add(new Span(start, next - start, Math.Max(start, offset) - offset, Math.Min(next, end) - offset));
+            spans[i - first] = new Span(start, next - start, Math.Max(start, offset) - offset, Math.Min(next, end) - offset);
         }
 
         // Current case and Symbol transforms preserve UTF-16 length. If a transform changes
         // length, keep its source extent atomic instead of inventing interior caret positions.
-        if (length != displayLength && spans.Count > 0)
+        if (length != displayLength && spans.Length > 0)
         {
             Span last = spans[^1];
             return new LayoutSourceMap(measurer,
                 [new Span(spans[0].Source, last.Source + last.Length - spans[0].Source, 0, displayLength)], visualMeasurer);
         }
-        return new LayoutSourceMap(measurer, spans.ToArray(), visualMeasurer);
+        return new LayoutSourceMap(measurer, spans, visualMeasurer);
     }
 
     internal LayoutSourceMap Slice(int skip, int length)

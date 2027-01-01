@@ -211,20 +211,8 @@ public sealed class RichTextEditor
         if (string.IsNullOrEmpty(text))
             return false;
 
-        RichTextDocument document = Document;
         var operations = new List<RichTextOperation>(2);
-        RichTextPosition at;
-        if (!Selection.IsEmpty)
-        {
-            RichTextEditResult deletion = document.DeleteRange(Selection);
-            operations.Add(new DeleteRangeOperation(Selection));
-            document = deletion.Document;
-            at = deletion.Caret;
-        }
-        else
-        {
-            at = document.ClampPosition(Selection.Focus);
-        }
+        (RichTextDocument document, RichTextPosition at) = Without(Selection, operations);
 
         InlineStyle style = document.InlineStyleAt(at);
         if (_pendingInline is InlineStyleDelta pending)
@@ -250,17 +238,8 @@ public sealed class RichTextEditor
         if (range.IsEmpty && text.Length == 0)
             return false;
 
-        RichTextDocument document = Document;
         var operations = new List<RichTextOperation>(2);
-        RichTextPosition at = range.Start;
-        if (!range.IsEmpty)
-        {
-            RichTextEditResult deletion = document.DeleteRange(range);
-            operations.Add(new DeleteRangeOperation(range));
-            document = deletion.Document;
-            at = deletion.Caret;
-        }
-
+        (RichTextDocument document, RichTextPosition at) = Without(range, operations);
         RichTextPosition caret = at;
         if (text.Length > 0)
         {
@@ -287,20 +266,8 @@ public sealed class RichTextEditor
         if (content is null || (content.ParagraphCount == 1 && content.Paragraphs[0].Length == 0))
             return false;
 
-        RichTextDocument document = Document;
         var operations = new List<RichTextOperation>(2);
-        RichTextPosition at;
-        if (!Selection.IsEmpty)
-        {
-            RichTextEditResult deletion = document.DeleteRange(Selection);
-            operations.Add(new DeleteRangeOperation(Selection));
-            document = deletion.Document;
-            at = deletion.Caret;
-        }
-        else
-        {
-            at = document.ClampPosition(Selection.Focus);
-        }
+        (RichTextDocument document, RichTextPosition at) = Without(Selection, operations);
 
         RichTextEditResult insertion = document.InsertDocument(at, content);
         operations.Add(new InsertDocumentOperation(at));
@@ -314,20 +281,8 @@ public sealed class RichTextEditor
     /// <summary>Splits the current paragraph at the caret (Enter).</summary>
     public bool SplitParagraph()
     {
-        RichTextDocument document = Document;
         var operations = new List<RichTextOperation>(2);
-        RichTextPosition at;
-        if (!Selection.IsEmpty)
-        {
-            RichTextEditResult deletion = document.DeleteRange(Selection);
-            operations.Add(new DeleteRangeOperation(Selection));
-            document = deletion.Document;
-            at = deletion.Caret;
-        }
-        else
-        {
-            at = document.ClampPosition(Selection.Focus);
-        }
+        (RichTextDocument document, RichTextPosition at) = Without(Selection, operations);
 
         RichTextEditResult split = document.SplitParagraph(at);
         operations.Add(new SplitParagraphOperation(at));
@@ -572,18 +527,23 @@ public sealed class RichTextEditor
     }
 
     /// <summary>Replaces the document with plain text and resets selection, history and the saved baseline.</summary>
-    public void LoadPlainText(string? text)
-    {
-        Document = RichTextDocument.FromPlainText(text);
-        _savedDocument = Document;
-        Selection = RichTextRange.Caret(RichTextDocument.Start);
-        _undo.Clear();
-        _redo.Clear();
-        _pendingInline = null;
-        _run = KeyboardRun.None;
-    }
+    public void LoadPlainText(string? text) => LoadDocument(RichTextDocument.FromPlainText(text));
 
     // --- Internals ---------------------------------------------------------
+
+    /// <summary>
+    /// The document without <paramref name="range"/> and where that was, for an edit
+    /// that puts something in its place; the deletion is logged when there is one.
+    /// </summary>
+    private (RichTextDocument Document, RichTextPosition At) Without(RichTextRange range, List<RichTextOperation> operations)
+    {
+        if (range.IsEmpty)
+            return (Document, Document.ClampPosition(range.Focus));
+
+        RichTextEditResult deletion = Document.DeleteRange(range);
+        operations.Add(new DeleteRangeOperation(range));
+        return (deletion.Document, deletion.Caret);
+    }
 
     private bool DeleteSelection()
     {

@@ -74,7 +74,7 @@ public enum RangeAffinity
 /// it walks the document's, so it never has to know how deep it is.
 /// </para>
 /// </remarks>
-public sealed class DocumentTable(
+public sealed partial class DocumentTable(
     int paragraphIndex,
     int paragraphCount,
     IReadOnlyList<TableRow> rows,
@@ -201,11 +201,15 @@ public sealed class DocumentTable(
 
     private DocumentTable CopyStructure(int index, int count, IReadOnlyList<TableRow> rows, IReadOnlyList<double>? widths, string? newName)
     {
+        if (index == ParagraphIndex && count == ParagraphCount && newName == Name && ReferenceEquals(widths, ColumnWidths) &&
+            (ReferenceEquals(rows, Rows) || rows.SequenceEqual(Rows)))
+            return this;
+
         var copy = (DocumentTable)MemberwiseClone();
         copy.ParagraphIndex = Math.Max(0, index);
         copy.ParagraphCount = Math.Max(0, count);
-        copy.Rows = Snapshot(rows);
-        copy.ColumnWidths = Snapshot(widths);
+        copy.Rows = ReferenceEquals(rows, Rows) ? Rows : Snapshot(rows);
+        copy.ColumnWidths = ReferenceEquals(widths, ColumnWidths) ? ColumnWidths : Snapshot(widths);
         copy.Name = newName;
 
         // The grid is this table's; the copy makes its own.
@@ -295,17 +299,6 @@ public sealed class DocumentTable(
     /// edit fell before it, which is the rule that keeps a cell around the
     /// paragraphs it held while they are typed in and split.
     /// </remarks>
-    /// <summary>
-    /// This table with its paragraph ranges moved for an edit that replaced
-    /// <paramref name="removed"/> paragraphs at <paramref name="at"/> with
-    /// <paramref name="inserted"/> of them. Returns null when the edit removed the
-    /// table outright.
-    /// </summary>
-    /// <remarks>
-    /// A range grows or shrinks when the edit fell inside it and moves when the
-    /// edit fell before it, which is the rule that keeps a cell around the
-    /// paragraphs it held while they are typed in and split.
-    /// </remarks>
     public DocumentTable? Shifted(int at, int removed, int inserted) =>
         Shifted(at, removed, inserted, RangeAffinity.Default);
 
@@ -315,74 +308,55 @@ public sealed class DocumentTable(
     /// <paramref name="inserted"/>, taking <paramref name="affinity"/> into account
     /// for insertions directly on table or cell boundaries.
     /// </summary>
-    public DocumentTable? Shifted(int at, int removed, int inserted, RangeAffinity affinity)
-    {
-        if (removed == inserted && removed == 0)
-            return this;
-
-        (int index, int count) = ShiftRange(ParagraphIndex, ParagraphCount, at, removed, inserted, affinity);
-        if (count <= 0)
-            return null;
-
-        var rows = new List<TableRow>(Rows.Count);
-        int held = 0;
-        foreach (TableRow row in Rows)
-        {
-            TableRow shifted = row.Shifted(at, removed, inserted, affinity);
-            foreach (TableCell cell in shifted.Cells)
-                held += cell.ParagraphCount;
-
-            rows.Add(shifted);
-        }
-
-        // An edit that took every paragraph out of every cell took the table with
-        // them. What the edit put back is body text: leaving the grid over it
-        // would draw an empty table and lay the paragraph out inside no cell,
-        // which is to say nowhere.
-        return held == 0 ? null : WithStructure(index, count, rows, ColumnWidths);
-    }
+    public DocumentTable? Shifted(int at, int removed, int inserted, RangeAffinity affinity) =>
+        removed == 0 && inserted == 0 ? this
+            : Moved((index, count) => ShiftRange(index, count, at, removed, inserted, affinity), dropsEmpty: true);
 
     /// <summary>
     /// Returns this table with its paragraph ranges shifted by a fixed offset.
     /// Recursively shifts all rows, cells, and nested tables.
     /// </summary>
-    public DocumentTable ShiftedBy(int paragraphOffset)
-    {
-        if (paragraphOffset == 0)
-            return this;
-
-        var rows = new List<TableRow>(Rows.Count);
-        foreach (TableRow row in Rows)
-            rows.Add(row.ShiftedBy(paragraphOffset));
-
-        return WithStructure(ParagraphIndex + paragraphOffset, ParagraphCount, rows, ColumnWidths);
-    }
+    public DocumentTable ShiftedBy(int paragraphOffset) =>
+        paragraphOffset == 0 ? this : Moved((index, count) => (index + paragraphOffset, count), dropsEmpty: false)!;
 
     /// <summary>
     /// Relocates all paragraph ranges in this table when a block of paragraphs is moved.
     /// Recursively relocates all rows, cells, and nested tables.
     /// </summary>
-    public DocumentTable? RelocateParagraphs(int sourceStart, int sourceCount, int destinationIndex)
-    {
-        if (sourceCount <= 0 || sourceStart == destinationIndex)
-            return this;
+    public DocumentTable? RelocateParagraphs(int sourceStart, int sourceCount, int destinationIndex) =>
+        sourceCount <= 0 || sourceStart == destinationIndex ? this
+            : Moved((index, count) => RelocateRange(index, count, sourceStart, sourceCount, destinationIndex), dropsEmpty: true);
 
-        (int index, int count) = RelocateRange(ParagraphIndex, ParagraphCount, sourceStart, sourceCount, destinationIndex);
-        if (count <= 0)
+    /// <summary>Where an edit puts a range of paragraphs.</summary>
+    internal delegate (int Index, int Count) RangeMove(int index, int count);
+
+    /// <summary>
+    /// This table with every range in it moved: its own, its cells' and those of the
+    /// tables nested in them. What does not move is shared with this table.
+    /// </summary>
+    /// <param name="move">Where each range goes.</param>
+    /// <param name="dropsEmpty">
+    /// Give null for a table left without a paragraph. An edit that took every
+    /// paragraph out of every cell took the table with them. What the edit put back
+    /// is body text: leaving the grid over it would draw an empty table and lay the
+    /// paragraph out inside no cell, which is to say nowhere.
+    /// </param>
+    internal DocumentTable? Moved(RangeMove move, bool dropsEmpty)
+    {
+        (int index, int count) = move(ParagraphIndex, ParagraphCount);
+        if (dropsEmpty && count <= 0)
             return null;
 
-        var rows = new List<TableRow>(Rows.Count);
-        int held = 0;
-        foreach (TableRow row in Rows)
-        {
-            TableRow relocated = row.RelocateParagraphs(sourceStart, sourceCount, destinationIndex);
-            foreach (TableCell cell in relocated.Cells)
-                held += cell.ParagraphCount;
+        IReadOnlyList<TableRow> rows = MoveCells(Rows, move, dropsEmpty);
+        return dropsEmpty && !rows.Any(static row => row.Cells.Any(static cell => cell.ParagraphCount > 0))
+            ? null
+            : WithStructure(index, count, rows, ColumnWidths);
+    }
 
-            rows.Add(relocated);
-        }
-
-        return held == 0 ? null : WithStructure(index, count, rows, ColumnWidths);
+    private static IReadOnlyList<TableRow> MoveCells(IReadOnlyList<TableRow> rows, RangeMove move, bool dropsEmpty)
+    {
+        Func<TableCell, TableCell> moveCell = cell => cell.Moved(move, dropsEmpty);
+        return RichTextDocument.MapItems(rows, row => row.WithCells(RichTextDocument.MapItems(row.Cells, moveCell)));
     }
 
     /// <summary>
@@ -415,43 +389,17 @@ public sealed class DocumentTable(
             };
         }
 
-        int start = MapBoundaryStart(index, at, removed, inserted, affinity);
-        int end = MapBoundaryEnd(index + count, at, removed, inserted, affinity);
+        int start = MapBoundary(index, at, removed, inserted, affinity is RangeAffinity.ShiftAtStart or RangeAffinity.StrictInterior);
+        int end = MapBoundary(index + count, at, removed, inserted, affinity is RangeAffinity.ExpandAtEnd or RangeAffinity.ExpandBoth);
         return (start, Math.Max(0, end - start));
     }
 
-    private static int MapBoundaryStart(int position, int at, int removed, int inserted, RangeAffinity affinity)
+    // Where one end of a range is after an edit. One that has paragraphs inserted
+    // right at it stays before them, unless they push it on.
+    private static int MapBoundary(int position, int at, int removed, int inserted, bool pushed)
     {
-        if (position < at)
+        if (position < at || (position == at && (removed > 0 || !pushed)))
             return position;
-
-        if (position == at)
-        {
-            if (removed > 0)
-                return at;
-
-            return affinity is RangeAffinity.ShiftAtStart or RangeAffinity.StrictInterior
-                ? at + inserted
-                : at;
-        }
-
-        return position >= at + removed ? position + inserted - removed : at;
-    }
-
-    private static int MapBoundaryEnd(int position, int at, int removed, int inserted, RangeAffinity affinity)
-    {
-        if (position < at)
-            return position;
-
-        if (position == at)
-        {
-            if (removed > 0)
-                return at;
-
-            return affinity is RangeAffinity.ExpandAtEnd or RangeAffinity.ExpandBoth
-                ? at + inserted
-                : at;
-        }
 
         return position >= at + removed ? position + inserted - removed : at;
     }
@@ -473,41 +421,17 @@ public sealed class DocumentTable(
         int sourceEnd = sourceStart + sourceCount;
         int rangeEnd = index + count;
 
-        // Case 1: The range is entirely within the moved source block
-        if (index >= sourceStart && (count == 0 ? index <= sourceEnd : rangeEnd <= sourceEnd))
-        {
-            int offset = index - sourceStart;
-            int newBlockStart = destinationIndex > sourceStart
-                ? destinationIndex - sourceCount
-                : destinationIndex;
-            return (newBlockStart + offset, count);
-        }
+        // A range in the moved block goes along with it.
+        if (index >= sourceStart && rangeEnd <= sourceEnd)
+            return (index + destinationIndex - (destinationIndex > sourceStart ? sourceEnd : sourceStart), count);
 
-        if (destinationIndex > sourceStart)
-        {
-            // Range is between sourceEnd and destinationIndex: shifts left by sourceCount
-            if (index >= sourceEnd && (count == 0 ? index <= destinationIndex : rangeEnd <= destinationIndex))
-                return (index - sourceCount, count);
+        // One the block moves past closes up behind it, or makes room for it.
+        if (index >= sourceEnd && rangeEnd <= destinationIndex)
+            return (index - sourceCount, count);
+        if (index >= destinationIndex && rangeEnd <= sourceStart)
+            return (index + sourceCount, count);
 
-            // Range is completely outside
-            if ((count == 0 ? index <= sourceStart : rangeEnd <= sourceStart) || index >= destinationIndex)
-                return (index, count);
-        }
-        else
-        {
-            // Range is between destinationIndex and sourceStart: shifts right by sourceCount
-            if (index >= destinationIndex && (count == 0 ? index <= sourceStart : rangeEnd <= sourceStart))
-                return (index + sourceCount, count);
-
-            // Range is completely outside
-            if ((count == 0 ? index <= destinationIndex : rangeEnd <= destinationIndex) || index >= sourceEnd)
-                return (index, count);
-        }
-
-        // Fallback for ranges straddling the boundary of the moved block
-        if (index <= Math.Min(sourceStart, destinationIndex) && rangeEnd >= Math.Max(sourceEnd, destinationIndex))
-            return (index, count);
-
+        // One outside the move, or around the whole of it, stays.
         return (index, count);
     }
 
@@ -570,723 +494,6 @@ public sealed class DocumentTable(
 
         error = null;
         return true;
-    }
-
-    /// <summary>
-    /// Moves the row at <paramref name="fromIndex"/> to <paramref name="toIndex"/>,
-    /// relocating paragraph indices of all rows, cells, and nested tables to preserve row-major order.
-    /// </summary>
-    public DocumentTable MoveRow(int fromIndex, int toIndex)
-    {
-        if (fromIndex < 0 || fromIndex >= Rows.Count || toIndex < 0 || toIndex >= Rows.Count || fromIndex == toIndex)
-            return this;
-
-        TableRow movingRow = Rows[fromIndex];
-        int sourceStart = int.MaxValue;
-        int sourceEnd = -1;
-        foreach (TableCell cell in movingRow.Cells)
-        {
-            if (!cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
-            {
-                sourceStart = Math.Min(sourceStart, cell.ParagraphIndex);
-                sourceEnd = Math.Max(sourceEnd, cell.ParagraphEnd);
-            }
-        }
-
-        int sourceCount = sourceEnd > sourceStart ? sourceEnd - sourceStart : 0;
-
-        TableRow targetRow = Rows[toIndex];
-        int destinationIndex;
-        if (toIndex < fromIndex)
-        {
-            destinationIndex = int.MaxValue;
-            foreach (TableCell cell in targetRow.Cells)
-            {
-                if (!cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
-                    destinationIndex = Math.Min(destinationIndex, cell.ParagraphIndex);
-            }
-            if (destinationIndex == int.MaxValue)
-                destinationIndex = ParagraphIndex;
-        }
-        else
-        {
-            destinationIndex = -1;
-            foreach (TableCell cell in targetRow.Cells)
-            {
-                if (!cell.IsRowSpanContinuation && cell.ParagraphCount > 0)
-                    destinationIndex = Math.Max(destinationIndex, cell.ParagraphEnd);
-            }
-            if (destinationIndex == -1)
-                destinationIndex = ParagraphEnd;
-        }
-
-        var newRows = new List<TableRow>(Rows);
-        newRows.RemoveAt(fromIndex);
-        newRows.Insert(toIndex, movingRow);
-
-        if (sourceCount <= 0)
-            return WithStructure(ParagraphIndex, ParagraphCount, newRows, ColumnWidths);
-
-        var remappedRows = new List<TableRow>(newRows.Count);
-        foreach (TableRow row in newRows)
-        {
-            var remappedCells = new List<TableCell>(row.Cells.Count);
-            foreach (TableCell cell in row.Cells)
-            {
-                (int newIdx, int newCnt) = RelocateRange(cell.ParagraphIndex, cell.ParagraphCount, sourceStart, sourceCount, destinationIndex);
-
-                List<DocumentTable>? relocatedTables = null;
-                if (cell.Tables.Count > 0)
-                {
-                    relocatedTables = new List<DocumentTable>(cell.Tables.Count);
-                    foreach (DocumentTable nested in cell.Tables)
-                    {
-                        if (nested.RelocateParagraphs(sourceStart, sourceCount, destinationIndex) is DocumentTable relocated)
-                            relocatedTables.Add(relocated);
-                    }
-                }
-
-                remappedCells.Add(cell.Copy(paragraphIndex: newIdx, paragraphCount: newCnt, tables: relocatedTables));
-            }
-            remappedRows.Add(row.WithCells(remappedCells));
-        }
-
-        return WithStructure(ParagraphIndex, ParagraphCount, remappedRows, ColumnWidths);
-    }
-
-    /// <summary>
-    /// Inserts a new row at <paramref name="atIndex"/>, adjusting paragraph indices and expanding intersecting row spans.
-    /// </summary>
-    public DocumentTable InsertRow(int atIndex, TableRow? row = null, int paragraphsPerCell = 1)
-    {
-        int target = Math.Clamp(atIndex, 0, Rows.Count);
-        int numCols = ColumnWidths.Count > 0
-            ? ColumnWidths.Count
-            : (Rows.Count > 0 ? Rows.Max(r => r.Cells.Count) : 1);
-
-        int insertAt;
-        if (target == 0)
-            insertAt = ParagraphIndex;
-        else if (target < Rows.Count)
-        {
-            insertAt = int.MaxValue;
-            foreach (TableCell cell in Rows[target].Cells)
-            {
-                if (!cell.IsRowSpanContinuation)
-                    insertAt = Math.Min(insertAt, cell.ParagraphIndex);
-            }
-            if (insertAt == int.MaxValue)
-                insertAt = ParagraphIndex;
-        }
-        else
-            insertAt = ParagraphEnd;
-
-        TableRow rowToInsert;
-        if (row is not null)
-        {
-            var anchoredCells = new List<TableCell>(row.Cells.Count);
-            int running = insertAt;
-            foreach (TableCell cell in row.Cells)
-            {
-                anchoredCells.Add(cell.Copy(paragraphIndex: running));
-                if (!cell.IsRowSpanContinuation)
-                    running += cell.ParagraphCount;
-            }
-            rowToInsert = row.WithCells(anchoredCells);
-        }
-        else
-        {
-            var defaultCells = new List<TableCell>(numCols);
-            int running = insertAt;
-            for (int c = 0; c < numCols; c++)
-            {
-                defaultCells.Add(new TableCell(running, paragraphsPerCell, columnIndex: c));
-                running += paragraphsPerCell;
-            }
-            rowToInsert = new TableRow(defaultCells);
-        }
-
-        int totalInserted = rowToInsert.Cells.Where(c => !c.IsRowSpanContinuation).Sum(c => c.ParagraphCount);
-
-        var newRows = new List<TableRow>(Rows.Count + 1);
-        for (int r = 0; r < target; r++)
-        {
-            TableRow existingRow = Rows[r];
-            var updatedCells = new List<TableCell>(existingRow.Cells.Count);
-            foreach (TableCell cell in existingRow.Cells)
-            {
-                if (r + cell.RowSpan > target)
-                {
-                    updatedCells.Add(cell.Copy(rowSpan: cell.RowSpan + 1));
-                }
-                else
-                {
-                    updatedCells.Add(cell);
-                }
-            }
-            newRows.Add(existingRow.WithCells(updatedCells));
-        }
-
-        newRows.Add(rowToInsert);
-
-        for (int r = target; r < Rows.Count; r++)
-        {
-            newRows.Add(Rows[r].ShiftedBy(totalInserted));
-        }
-
-        return WithStructure(ParagraphIndex, ParagraphCount + totalInserted, newRows, ColumnWidths);
-    }
-
-    /// <summary>
-    /// Deletes the row at <paramref name="atIndex"/>, reducing row spans and shifting subsequent paragraph indices.
-    /// </summary>
-    public DocumentTable? DeleteRow(int atIndex) => DeleteRow(atIndex, null);
-
-    internal DocumentTable? DeleteRow(int atIndex, List<int>? paragraphSources)
-    {
-        if (atIndex < 0 || atIndex >= Rows.Count)
-            return this;
-        if (Rows.Count == 1)
-            return null;
-
-        var promotions = atIndex + 1 < Rows.Count
-            ? Rows[atIndex].Cells.Where(cell => !cell.IsRowSpanContinuation && cell.RowSpan > 1)
-                .ToDictionary(cell => cell.ColumnIndex, cell => WithReducedRowSpan(cell))
-            : [];
-        var newRows = new List<TableRow>(Rows.Count - 1);
-        int nextParagraph = ParagraphIndex;
-        for (int r = 0; r < Rows.Count; r++)
-        {
-            if (r == atIndex)
-                continue;
-
-            TableRow row = Rows[r];
-            IEnumerable<TableCell> sourceCells = row.Cells;
-            if (r == atIndex + 1 && promotions.Count > 0)
-            {
-                sourceCells = sourceCells
-                    .Where(cell => !cell.IsRowSpanContinuation || !promotions.ContainsKey(cell.ColumnIndex))
-                    .Concat(promotions.Values).OrderBy(cell => cell.ColumnIndex);
-            }
-
-            var updatedCells = new List<TableCell>(row.Cells.Count);
-            foreach (TableCell original in sourceCells)
-            {
-                TableCell cell = r < atIndex && !original.IsRowSpanContinuation && original.RowSpan > atIndex - r
-                    ? WithReducedRowSpan(original)
-                    : original;
-                updatedCells.Add(cell.ShiftedBy(nextParagraph - cell.ParagraphIndex));
-                if (cell.IsRowSpanContinuation)
-                    continue;
-
-                if (paragraphSources is not null)
-                {
-                    for (int p = 0; p < cell.ParagraphCount; p++)
-                        paragraphSources.Add(cell.ParagraphIndex + p);
-                }
-                nextParagraph += cell.ParagraphCount;
-            }
-            newRows.Add(row.WithCells(updatedCells));
-        }
-
-        return WithStructure(ParagraphIndex, nextParagraph - ParagraphIndex, newRows, ColumnWidths);
-
-        static TableCell WithReducedRowSpan(TableCell cell) =>
-            new(cell.ParagraphIndex, cell.ParagraphCount, cell.ColumnIndex, cell.ColumnSpan, cell.RowSpan - 1,
-                cell.Shading, cell.Borders, cell.IsRowSpanContinuation, cell.Tables, cell.Padding, cell.VerticalAlignment,
-                cell.Formula, cell.NumberFormat, cell.Value, cell.WrapText, cell.Note, cell.Hyperlink);
-    }
-
-    /// <summary>
-    /// Inserts a new column at <paramref name="atIndex"/>, adjusting column indices, spans, widths, and paragraph ranges.
-    /// </summary>
-    public DocumentTable InsertColumn(int atIndex, double width = 0, int paragraphsPerCell = 1) =>
-        InsertColumn(atIndex, width, paragraphsPerCell, out _);
-
-    internal DocumentTable InsertColumn(int atIndex, double width, int paragraphsPerCell, out int target)
-    {
-        int maxCols = ColumnWidths.Count > 0
-            ? ColumnWidths.Count
-            : (Rows.Count > 0 ? Rows.Max(r => r.Cells.Count) : 0);
-        target = Math.Clamp(atIndex, 0, maxCols);
-
-        List<double>? newWidths = null;
-        if (ColumnWidths.Count > 0)
-        {
-            newWidths = new List<double>(ColumnWidths);
-            if (target <= newWidths.Count)
-                newWidths.Insert(target, Math.Max(0, width));
-        }
-
-        var modifiedRows = new List<TableRow>(Rows.Count);
-        foreach (TableRow row in Rows)
-        {
-            var newCells = new List<TableCell>(row.Cells.Count + 1);
-            bool insertedInRow = false;
-
-            foreach (TableCell cell in row.Cells)
-            {
-                int c0 = cell.ColumnIndex;
-                int cs = cell.ColumnSpan;
-
-                if (c0 < target && c0 + cs > target)
-                {
-                    newCells.Add(cell.Copy(columnIndex: c0, columnSpan: cs + 1));
-                    insertedInRow = true;
-                }
-                else if (c0 >= target)
-                {
-                    if (!insertedInRow)
-                    {
-                        newCells.Add(new TableCell(0, paragraphsPerCell, columnIndex: target));
-                        insertedInRow = true;
-                    }
-                    newCells.Add(cell.Copy(columnIndex: c0 + 1));
-                }
-                else
-                {
-                    newCells.Add(cell);
-                }
-            }
-
-            if (!insertedInRow)
-            {
-                newCells.Add(new TableCell(0, paragraphsPerCell, columnIndex: target));
-            }
-
-            modifiedRows.Add(row.WithCells(newCells));
-        }
-
-        int running = ParagraphIndex;
-        var reanchoredRows = new List<TableRow>(modifiedRows.Count);
-        foreach (TableRow row in modifiedRows)
-        {
-            var reanchoredCells = new List<TableCell>(row.Cells.Count);
-            foreach (TableCell cell in row.Cells.OrderBy(c => c.ColumnIndex))
-            {
-                int cellCount = cell.IsRowSpanContinuation ? 0 : cell.ParagraphCount;
-                int oldStart = cell.ParagraphIndex;
-                int newStart = running;
-
-                List<DocumentTable>? relocatedTables = null;
-                if (cell.Tables.Count > 0)
-                {
-                    int delta = newStart - oldStart;
-                    relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
-                }
-
-                reanchoredCells.Add(cell.Copy(paragraphIndex: newStart, paragraphCount: cellCount, tables: relocatedTables));
-
-                running += cellCount;
-            }
-            reanchoredRows.Add(row.WithCells(reanchoredCells));
-        }
-
-        return WithStructure(ParagraphIndex, running - ParagraphIndex, reanchoredRows, newWidths);
-    }
-
-    /// <summary>
-    /// Deletes the column at <paramref name="atIndex"/>, adjusting column spans, widths, and paragraph ranges.
-    /// </summary>
-    public DocumentTable? DeleteColumn(int atIndex)
-    {
-        int maxCols = ColumnWidths.Count > 0
-            ? ColumnWidths.Count
-            : (Rows.Count > 0 ? Rows.Max(r => r.Cells.Count) : 0);
-        if (atIndex < 0 || atIndex >= maxCols)
-            return this;
-
-        if (maxCols <= 1)
-            return null;
-
-        List<double>? newWidths = null;
-        if (ColumnWidths.Count > 0 && atIndex < ColumnWidths.Count)
-        {
-            newWidths = new List<double>(ColumnWidths);
-            newWidths.RemoveAt(atIndex);
-        }
-
-        var modifiedRows = new List<TableRow>(Rows.Count);
-        foreach (TableRow row in Rows)
-        {
-            var newCells = new List<TableCell>(row.Cells.Count);
-            foreach (TableCell cell in row.Cells)
-            {
-                int c0 = cell.ColumnIndex;
-                int cs = cell.ColumnSpan;
-
-                if (c0 == atIndex && cs == 1)
-                {
-                    continue;
-                }
-                else if (c0 < atIndex && c0 + cs > atIndex)
-                {
-                    newCells.Add(cell.Copy(columnIndex: c0, columnSpan: cs - 1));
-                }
-                else if (c0 == atIndex && cs > 1)
-                {
-                    newCells.Add(cell.Copy(columnIndex: c0, columnSpan: cs - 1));
-                }
-                else if (c0 > atIndex)
-                {
-                    newCells.Add(cell.Copy(columnIndex: c0 - 1));
-                }
-                else
-                {
-                    newCells.Add(cell);
-                }
-            }
-            modifiedRows.Add(row.WithCells(newCells));
-        }
-
-        int running = ParagraphIndex;
-        var reanchoredRows = new List<TableRow>(modifiedRows.Count);
-        foreach (TableRow row in modifiedRows)
-        {
-            var reanchoredCells = new List<TableCell>(row.Cells.Count);
-            foreach (TableCell cell in row.Cells.OrderBy(c => c.ColumnIndex))
-            {
-                int cellCount = cell.IsRowSpanContinuation ? 0 : cell.ParagraphCount;
-                int oldStart = cell.ParagraphIndex;
-                int newStart = running;
-
-                List<DocumentTable>? relocatedTables = null;
-                if (cell.Tables.Count > 0)
-                {
-                    int delta = newStart - oldStart;
-                    relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
-                }
-
-                reanchoredCells.Add(cell.Copy(paragraphIndex: newStart, paragraphCount: cellCount, tables: relocatedTables));
-
-                running += cellCount;
-            }
-            reanchoredRows.Add(row.WithCells(reanchoredCells));
-        }
-
-        return WithStructure(ParagraphIndex, running - ParagraphIndex, reanchoredRows, newWidths);
-    }
-
-    /// <summary>
-    /// Merges a rectangular block of cells starting at (<paramref name="startRow"/>, <paramref name="startColumn"/>)
-    /// across <paramref name="rowSpan"/> rows and <paramref name="columnSpan"/> columns.
-    /// Preserves all cell paragraphs and nested tables inside the root cell.
-    /// </summary>
-    public DocumentTable MergeCells(int startRow, int startColumn, int rowSpan, int columnSpan) =>
-        MergeCells(startRow, startColumn, rowSpan, columnSpan, null);
-
-    internal DocumentTable MergeCells(int startRow, int startColumn, int rowSpan, int columnSpan, List<int>? paragraphSources)
-    {
-        if (startRow < 0 || startRow >= Rows.Count || startColumn < 0 || rowSpan < 1 || columnSpan < 1)
-            return this;
-
-        if (rowSpan == 1 && columnSpan == 1)
-            return this;
-
-        int endRow = Math.Min(Rows.Count, startRow + rowSpan);
-
-        TableCell? rootCell = null;
-        int totalParas = 0;
-        var mergedSources = new List<TableCell>();
-
-        for (int r = startRow; r < endRow; r++)
-        {
-            foreach (TableCell cell in Rows[r].Cells)
-            {
-                if (cell.ColumnIndex >= startColumn && cell.ColumnIndex < startColumn + columnSpan)
-                {
-                    if (r == startRow && cell.ColumnIndex == startColumn)
-                        rootCell = cell;
-
-                    if (!cell.IsRowSpanContinuation)
-                    {
-                        totalParas += cell.ParagraphCount;
-                        mergedSources.Add(cell);
-                    }
-                }
-            }
-        }
-
-        if (rootCell is null || rootCell.IsRowSpanContinuation)
-            return this;
-
-        var newRows = new List<TableRow>(Rows.Count);
-        TableCell? mergedRoot = null;
-        for (int r = 0; r < Rows.Count; r++)
-        {
-            TableRow row = Rows[r];
-            if (r < startRow || r >= endRow)
-            {
-                newRows.Add(row);
-                continue;
-            }
-
-            var newCells = new List<TableCell>(row.Cells.Count);
-            if (r == startRow)
-            {
-                foreach (TableCell cell in row.Cells)
-                {
-                    if (cell.ColumnIndex == startColumn)
-                    {
-                        mergedRoot = rootCell.Copy(paragraphCount: totalParas, columnSpan: columnSpan, rowSpan: rowSpan,
-                            tables: []);
-                        newCells.Add(mergedRoot);
-                    }
-                    else if (cell.ColumnIndex > startColumn && cell.ColumnIndex < startColumn + columnSpan)
-                    {
-                        continue;
-                    }
-                    else
-                    {
-                        newCells.Add(cell);
-                    }
-                }
-            }
-            else
-            {
-                bool continuationAdded = false;
-                foreach (TableCell cell in row.Cells)
-                {
-                    if (cell.ColumnIndex >= startColumn && cell.ColumnIndex < startColumn + columnSpan)
-                    {
-                        if (!continuationAdded)
-                        {
-                            newCells.Add(new TableCell(
-                                rootCell.ParagraphIndex,
-                                paragraphCount: 0,
-                                startColumn,
-                                columnSpan: columnSpan,
-                                rowSpan: 1,
-                                rootCell.Shading,
-                                rootCell.Borders,
-                                isRowSpanContinuation: true,
-                                tables: null,
-                                rootCell.Padding,
-                                rootCell.VerticalAlignment));
-                            continuationAdded = true;
-                        }
-                    }
-                    else
-                    {
-                        newCells.Add(cell);
-                    }
-                }
-            }
-            newRows.Add(row.WithCells(newCells));
-        }
-
-        int running = ParagraphIndex;
-        var reanchoredRows = new List<TableRow>(newRows.Count);
-        foreach (TableRow row in newRows)
-        {
-            var reanchoredCells = new List<TableCell>(row.Cells.Count);
-            foreach (TableCell cell in row.Cells.OrderBy(c => c.ColumnIndex))
-            {
-                int cellCount = cell.IsRowSpanContinuation ? 0 : cell.ParagraphCount;
-                int oldStart = cell.ParagraphIndex;
-                int newStart = running;
-
-                List<DocumentTable>? relocatedTables = null;
-                if (ReferenceEquals(cell, mergedRoot))
-                {
-                    int destination = newStart;
-                    foreach (TableCell source in mergedSources)
-                    {
-                        foreach (DocumentTable nested in source.Tables)
-                            (relocatedTables ??= []).Add(nested.ShiftedBy(destination - source.ParagraphIndex));
-                        if (paragraphSources is not null)
-                        {
-                            for (int p = 0; p < source.ParagraphCount; p++)
-                                paragraphSources.Add(source.ParagraphIndex + p);
-                        }
-                        destination += source.ParagraphCount;
-                    }
-                }
-                else
-                {
-                    if (cell.Tables.Count > 0)
-                    {
-                        int delta = newStart - oldStart;
-                        relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
-                    }
-                    if (paragraphSources is not null)
-                    {
-                        for (int p = 0; p < cellCount; p++)
-                            paragraphSources.Add(oldStart + p);
-                    }
-                }
-
-                reanchoredCells.Add(cell.Copy(paragraphIndex: newStart, paragraphCount: cellCount, tables: relocatedTables));
-
-                running += cellCount;
-            }
-            reanchoredRows.Add(row.WithCells(reanchoredCells));
-        }
-
-        return WithStructure(ParagraphIndex, running - ParagraphIndex, reanchoredRows, ColumnWidths);
-    }
-
-    /// <summary>
-    /// Splits the cell at (<paramref name="row"/>, <paramref name="column"/>), restoring individual cells if previously merged.
-    /// </summary>
-    public DocumentTable SplitCell(int row, int column, int horizontalSplit = 1, int verticalSplit = 1, int newParagraphsPerSplit = 1) =>
-        SplitCell(row, column, horizontalSplit, verticalSplit, newParagraphsPerSplit, null);
-
-    internal DocumentTable SplitCell(int row, int column, int horizontalSplit, int verticalSplit, int newParagraphsPerSplit,
-        List<int?>? paragraphSources)
-    {
-        if (row < 0 || row >= Rows.Count || column < 0)
-            return this;
-
-        TableCell? targetCell = null;
-        foreach (TableCell c in Rows[row].Cells)
-        {
-            if (c.ColumnIndex == column && !c.IsRowSpanContinuation)
-            {
-                targetCell = c;
-                break;
-            }
-        }
-
-        if (targetCell is null)
-            return this;
-
-        int rs = targetCell.RowSpan;
-        int cs = targetCell.ColumnSpan;
-
-        if (rs == 1 && cs == 1 && horizontalSplit <= 1 && verticalSplit <= 1)
-            return this;
-
-        HashSet<TableCell>? introduced = paragraphSources is null ? null : [];
-
-        if (rs == 1 && cs == 1 && horizontalSplit > 1)
-        {
-            var newRows = new List<TableRow>(Rows.Count);
-            for (int r = 0; r < Rows.Count; r++)
-            {
-                TableRow tableRow = Rows[r];
-                if (r != row)
-                {
-                    newRows.Add(tableRow);
-                    continue;
-                }
-
-                var newCells = new List<TableCell>(tableRow.Cells.Count + horizontalSplit - 1);
-                foreach (TableCell cell in tableRow.Cells)
-                {
-                    if (cell.ColumnIndex == column && !cell.IsRowSpanContinuation)
-                    {
-                        var root = cell.Copy(paragraphCount: Math.Max(1, cell.ParagraphCount), columnIndex: column, columnSpan: 1, rowSpan: 1,
-                            isRowSpanContinuation: false);
-                        newCells.Add(cell.ParagraphCount == 0 ? Introduced(root) : root);
-
-                        for (int h = 1; h < horizontalSplit; h++)
-                        {
-                            newCells.Add(Introduced(cell.Blank(cell.ParagraphIndex, newParagraphsPerSplit, column + h)));
-                        }
-                    }
-                    else if (cell.ColumnIndex > column)
-                    {
-                        newCells.Add(cell.Copy(columnIndex: cell.ColumnIndex + horizontalSplit - 1));
-                    }
-                    else
-                    {
-                        newCells.Add(cell);
-                    }
-                }
-                newRows.Add(tableRow.WithCells(newCells));
-            }
-
-            return Reanchor(newRows);
-        }
-
-        if (rs > 1 || cs > 1)
-        {
-            var newRows = new List<TableRow>(Rows.Count);
-            for (int r = 0; r < Rows.Count; r++)
-            {
-                TableRow tableRow = Rows[r];
-                if (r < row || r >= row + rs)
-                {
-                    newRows.Add(tableRow);
-                    continue;
-                }
-
-                var newCells = new List<TableCell>(tableRow.Cells.Count + cs);
-                foreach (TableCell cell in tableRow.Cells)
-                {
-                    if (r == row && cell.ColumnIndex == column)
-                    {
-                        var root = cell.Copy(paragraphCount: Math.Max(1, cell.ParagraphCount), columnIndex: column, columnSpan: 1, rowSpan: 1,
-                            isRowSpanContinuation: false);
-                        newCells.Add(cell.ParagraphCount == 0 ? Introduced(root) : root);
-
-                        for (int c = 1; c < cs; c++)
-                        {
-                            newCells.Add(Introduced(cell.Blank(cell.ParagraphIndex, newParagraphsPerSplit, column + c)));
-                        }
-                    }
-                    else if (r > row && cell.ColumnIndex == column && cell.IsRowSpanContinuation)
-                    {
-                        for (int c = 0; c < cs; c++)
-                        {
-                            newCells.Add(Introduced(targetCell.Blank(cell.ParagraphIndex, newParagraphsPerSplit, column + c)));
-                        }
-                    }
-                    else
-                    {
-                        newCells.Add(cell);
-                    }
-                }
-                newRows.Add(tableRow.WithCells(newCells));
-            }
-
-            return Reanchor(newRows);
-        }
-
-        return this;
-
-        TableCell Introduced(TableCell cell)
-        {
-            introduced?.Add(cell);
-            return cell;
-        }
-
-        DocumentTable Reanchor(List<TableRow> newRows)
-        {
-            int running = ParagraphIndex;
-            var reanchoredRows = new List<TableRow>(newRows.Count);
-            foreach (TableRow tableRow in newRows)
-            {
-                var reanchoredCells = new List<TableCell>(tableRow.Cells.Count);
-                foreach (TableCell cell in tableRow.Cells.OrderBy(c => c.ColumnIndex))
-                {
-                    int cellCount = cell.IsRowSpanContinuation ? 0 : cell.ParagraphCount;
-                    int oldStart = cell.ParagraphIndex;
-                    int newStart = running;
-
-                    List<DocumentTable>? relocatedTables = null;
-                    if (cell.Tables.Count > 0)
-                    {
-                        int delta = newStart - oldStart;
-                        relocatedTables = cell.Tables.Select(t => t.ShiftedBy(delta)).ToList();
-                    }
-
-                    reanchoredCells.Add(cell.Copy(paragraphIndex: newStart, paragraphCount: cellCount, tables: relocatedTables));
-
-                    if (paragraphSources is not null)
-                    {
-                        bool isNew = introduced!.Contains(cell);
-                        for (int p = 0; p < cellCount; p++)
-                            paragraphSources.Add(isNew ? null : oldStart + p);
-                    }
-                    running += cellCount;
-                }
-                reanchoredRows.Add(tableRow.WithCells(reanchoredCells));
-            }
-
-            return WithStructure(ParagraphIndex, running - ParagraphIndex, reanchoredRows, ColumnWidths);
-        }
     }
 
     private TableGrid? _grid;
@@ -1376,8 +583,12 @@ public sealed class TableRow(IReadOnlyList<TableCell> cells, bool isHeader = fal
     /// <summary>Prevent page breaks between this row and the next row when both fit on a page.</summary>
     public bool KeepWithNext { get; } = keepWithNext;
 
+    /// <summary>This row with other cells, or the row itself where they are its own.</summary>
     internal TableRow WithCells(IReadOnlyList<TableCell> cells)
     {
+        if (ReferenceEquals(cells, Cells) || cells.SequenceEqual(Cells))
+            return this;
+
         var copy = (TableRow)MemberwiseClone();
         copy.Cells = Snapshot(cells);
         return copy;
@@ -1385,35 +596,6 @@ public sealed class TableRow(IReadOnlyList<TableCell> cells, bool isHeader = fal
 
     private static IReadOnlyList<TableCell> Snapshot(IReadOnlyList<TableCell>? cells) =>
         cells is null || cells.Count == 0 ? [] : Array.AsReadOnly<TableCell>([.. cells]);
-
-    internal TableRow Shifted(int at, int removed, int inserted, RangeAffinity affinity = RangeAffinity.Default)
-    {
-        var cells = new List<TableCell>(Cells.Count);
-        foreach (TableCell cell in Cells)
-            cells.Add(cell.Shifted(at, removed, inserted, affinity));
-        return WithCells(cells);
-    }
-
-    internal TableRow ShiftedBy(int paragraphOffset)
-    {
-        if (paragraphOffset == 0)
-            return this;
-
-        var cells = new List<TableCell>(Cells.Count);
-        foreach (TableCell cell in Cells)
-            cells.Add(cell.ShiftedBy(paragraphOffset));
-
-        return WithCells(cells);
-    }
-
-    internal TableRow RelocateParagraphs(int sourceStart, int sourceCount, int destinationIndex)
-    {
-        var cells = new List<TableCell>(Cells.Count);
-        foreach (TableCell cell in Cells)
-            cells.Add(cell.RelocateParagraphs(sourceStart, sourceCount, destinationIndex));
-
-        return WithCells(cells);
-    }
 }
 
 /// <summary>
@@ -1458,10 +640,20 @@ public sealed class TableCell(
     {
     }
 
-    // Fields, so a copy can take another value.
-    private bool _wrapText = wrapText;
-    private CellHyperlink? _hyperlink = hyperlink;
-    private CellNote? _note = note;
+    // What the cell holds besides its paragraphs, and how it looks. An edit moves
+    // every cell after it, and the undo history keeps each state, so cells that
+    // only moved share this with the ones they were.
+    private Content _content = new(shading, borders, padding, verticalAlignment, formula, numberFormat, value, wrapText, note, hyperlink);
+
+    private sealed record Content(BColor Shading, CellBorders Borders, TableCellPadding? Padding, CellVerticalAlignment VerticalAlignment,
+        string? Formula, string? NumberFormat, CellValue? Value, bool WrapText, CellNote? Note, CellHyperlink? Hyperlink);
+
+    private TableCell With(Content content)
+    {
+        var copy = (TableCell)MemberwiseClone();
+        copy._content = content;
+        return copy;
+    }
 
     /// <summary>
     /// A copy of this cell with the values given in place of its own. Everything
@@ -1484,8 +676,8 @@ public sealed class TableCell(
         copy.ColumnIndex = Math.Max(0, columnIndex ?? ColumnIndex);
         copy.ColumnSpan = Math.Max(1, columnSpan ?? ColumnSpan);
         copy.RowSpan = Math.Max(1, rowSpan ?? RowSpan);
-        copy.Borders = borders ?? Borders;
-        copy.Padding = padding ?? Padding;
+        if (borders is not null || padding is not null)
+            copy._content = _content with { Borders = borders ?? Borders, Padding = padding ?? Padding };
         copy.IsRowSpanContinuation = isRowSpanContinuation ?? IsRowSpanContinuation;
         if (tables is not null)
             copy.Tables = [.. tables];
@@ -1500,37 +692,24 @@ public sealed class TableCell(
     {
         TableCell copy = Copy(paragraphIndex, paragraphCount, columnIndex, columnSpan: 1, rowSpan: 1,
             isRowSpanContinuation: false, tables: []);
-        copy.Formula = null;
-        copy.Value = null;
-        copy._hyperlink = null;
-        copy._note = null;
+        copy._content = _content with { Formula = null, Value = null, Hyperlink = null, Note = null };
         return copy;
     }
 
     /// <summary>Whether text wrapping is enabled for this cell.</summary>
-    public bool WrapText { get => _wrapText; init => _wrapText = value; }
+    public bool WrapText { get => _content.WrapText; init => _content = _content with { WrapText = value }; }
 
     /// <summary>Optional user note or comment attached to this cell.</summary>
-    public CellNote? Note { get => _note; init => _note = value; }
+    public CellNote? Note { get => _content.Note; init => _content = _content with { Note = value }; }
 
     /// <summary>Optional hyperlink attached to this cell.</summary>
-    public CellHyperlink? Hyperlink { get => _hyperlink; init => _hyperlink = value; }
+    public CellHyperlink? Hyperlink { get => _content.Hyperlink; init => _content = _content with { Hyperlink = value }; }
 
     /// <summary>Returns a copy of this cell with the specified text wrap setting.</summary>
-    public TableCell WithWrapText(bool wrap)
-    {
-        TableCell copy = Copy();
-        copy._wrapText = wrap;
-        return copy;
-    }
+    public TableCell WithWrapText(bool wrap) => With(_content with { WrapText = wrap });
 
     /// <summary>Returns a copy of this cell with the specified hyperlink.</summary>
-    public TableCell WithHyperlink(CellHyperlink? link)
-    {
-        TableCell copy = Copy();
-        copy._hyperlink = link;
-        return copy;
-    }
+    public TableCell WithHyperlink(CellHyperlink? link) => With(_content with { Hyperlink = link });
 
     /// <summary>The document paragraph this cell's text starts at.</summary>
     public int ParagraphIndex { get; private set; } = Math.Max(0, paragraphIndex);
@@ -1551,13 +730,13 @@ public sealed class TableCell(
     public int RowSpan { get; private set; } = Math.Max(1, rowSpan);
 
     /// <summary>The cell's background, or <see cref="BColor.Empty"/> for none.</summary>
-    public BColor Shading { get; } = shading;
+    public BColor Shading => _content.Shading;
 
-    public CellBorders Borders { get; private set; } = borders;
+    public CellBorders Borders => _content.Borders;
 
     /// <summary>Explicit cell insets; null uses the table's horizontal padding and no vertical inset.</summary>
-    public TableCellPadding? Padding { get; private set; } = padding;
-    public CellVerticalAlignment VerticalAlignment { get; } = verticalAlignment;
+    public TableCellPadding? Padding => _content.Padding;
+    public CellVerticalAlignment VerticalAlignment => _content.VerticalAlignment;
 
     public TableCellPadding PaddingFor(DocumentTable table) =>
         Padding ?? new TableCellPadding(table.CellPadding, 0, table.CellPadding, 0);
@@ -1573,89 +752,40 @@ public sealed class TableCell(
     public IReadOnlyList<DocumentTable> Tables { get; private set; } = tables is null || tables.Count == 0 ? [] : [.. tables];
 
     /// <summary>Optional spreadsheet or table formula (e.g. "=SUM(ABOVE)" or "=A1+B1").</summary>
-    public string? Formula { get; private set; } = formula;
+    public string? Formula => _content.Formula;
 
     /// <summary>Optional cell number or date format string (e.g. "$#,##0.00" or "yyyy-mm-dd").</summary>
-    public string? NumberFormat { get; private set; } = numberFormat;
+    public string? NumberFormat => _content.NumberFormat;
 
     /// <summary>Optional strongly-typed cell value (number, text, boolean, error, or empty).</summary>
-    public CellValue? Value { get; private set; } = value;
+    public CellValue? Value => _content.Value;
 
     /// <summary>Returns a copy of this cell with the specified formula.</summary>
-    public TableCell WithFormula(string? newFormula)
-    {
-        TableCell copy = Copy();
-        copy.Formula = newFormula;
-        return copy;
-    }
+    public TableCell WithFormula(string? newFormula) => With(_content with { Formula = newFormula });
 
     /// <summary>Returns a copy of this cell with the specified number format string.</summary>
-    public TableCell WithNumberFormat(string? newFormat)
-    {
-        TableCell copy = Copy();
-        copy.NumberFormat = newFormat;
-        return copy;
-    }
+    public TableCell WithNumberFormat(string? newFormat) => With(_content with { NumberFormat = newFormat });
 
     /// <summary>Returns a copy of this cell with the specified strongly-typed cell value.</summary>
-    public TableCell WithValue(CellValue? newValue)
+    public TableCell WithValue(CellValue? newValue) => With(_content with { Value = newValue });
+
+    /// <summary>This cell with its range and its tables' moved, or the cell itself where they stay.</summary>
+    internal TableCell Moved(DocumentTable.RangeMove move, bool dropsEmpty)
     {
-        TableCell copy = Copy();
-        copy.Value = newValue;
-        return copy;
+        (int index, int count) = move(ParagraphIndex, ParagraphCount);
+        DocumentTable[]? tables = Tables.Count == 0 ? null : MovedTables(move, dropsEmpty);
+        return index == ParagraphIndex && count == ParagraphCount && (tables is null || tables.SequenceEqual(Tables))
+            ? this
+            : Copy(paragraphIndex: index, paragraphCount: count, tables: tables);
     }
 
-    internal TableCell Shifted(int at, int removed, int inserted, RangeAffinity affinity = RangeAffinity.Default)
-    {
-        (int index, int count) = DocumentTable.ShiftRange(ParagraphIndex, ParagraphCount, at, removed, inserted, affinity);
+    private DocumentTable[] MovedTables(DocumentTable.RangeMove move, bool dropsEmpty) =>
+        [.. Tables.Select(table => table.Moved(move, dropsEmpty)).OfType<DocumentTable>()];
 
-        List<DocumentTable>? tables = null;
-        if (Tables.Count > 0)
-        {
-            tables = new List<DocumentTable>(Tables.Count);
-            foreach (DocumentTable table in Tables)
-            {
-                if (table.Shifted(at, removed, inserted, affinity) is DocumentTable shifted)
-                    tables.Add(shifted);
-            }
-        }
+    internal TableCell ShiftedBy(int paragraphOffset) => paragraphOffset == 0 ? this
+        : Copy(paragraphIndex: ParagraphIndex + paragraphOffset, tables: Tables.Count == 0 ? null : TablesShiftedBy(paragraphOffset));
 
-        return Copy(paragraphIndex: index, paragraphCount: count, tables: tables);
-    }
-
-    internal TableCell ShiftedBy(int paragraphOffset)
-    {
-        if (paragraphOffset == 0)
-            return this;
-
-        List<DocumentTable>? tables = null;
-        if (Tables.Count > 0)
-        {
-            tables = new List<DocumentTable>(Tables.Count);
-            foreach (DocumentTable table in Tables)
-                tables.Add(table.ShiftedBy(paragraphOffset));
-        }
-
-        return Copy(paragraphIndex: ParagraphIndex + paragraphOffset, tables: tables);
-    }
-
-    internal TableCell RelocateParagraphs(int sourceStart, int sourceCount, int destinationIndex)
-    {
-        (int index, int count) = DocumentTable.RelocateRange(ParagraphIndex, ParagraphCount, sourceStart, sourceCount, destinationIndex);
-
-        List<DocumentTable>? tables = null;
-        if (Tables.Count > 0)
-        {
-            tables = new List<DocumentTable>(Tables.Count);
-            foreach (DocumentTable table in Tables)
-            {
-                if (table.RelocateParagraphs(sourceStart, sourceCount, destinationIndex) is DocumentTable relocated)
-                    tables.Add(relocated);
-            }
-        }
-
-        return Copy(paragraphIndex: index, paragraphCount: count, tables: tables);
-    }
+    private DocumentTable[] TablesShiftedBy(int paragraphOffset) => [.. Tables.Select(table => table.ShiftedBy(paragraphOffset))];
 }
 
 /// <summary>Cell insets in points, measured inward from each border.</summary>

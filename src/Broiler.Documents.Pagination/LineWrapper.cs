@@ -27,32 +27,37 @@ internal sealed class LineWrapper(double tabStopPoints, IDocumentTextMeasurer? t
     {
         var rows = new List<List<LayoutPiece>>();
         int start = 0;
-        for (int end = 0; end <= tokens.Count; end++)
+        while (true)
         {
-            if (end < tokens.Count && !tokens[end].IsForcedBreak)
-                continue;
-
+            // Everything up to the next forced break, or to the end.
+            int found = tokens.FindIndex(start, static token => token.IsForcedBreak);
+            int end = found < 0 ? tokens.Count : found;
             int firstRow = rows.Count;
             foreach (var line in ParagraphComposer.ComposeLines(
-                tokens.Skip(start).Take(end - start).Select(token => new ParagraphItem<LayoutToken>(token, token.Width, token.IsWhitespace)),
+                tokens.Skip(start).Take(end - start).Select(static token => new ParagraphItem<LayoutToken>(token, token.Width, token.IsWhitespace)),
                 index =>
                 {
                     TextBand band = bandFor(firstRow + index);
                     bands?.Add(band);
                     return band.Width;
                 },
-                (token, width) => BreakToken(token, width).Select(part => new ParagraphItem<LayoutToken>(part, part.Width)),
-                discretionaryBreak: token => token.Hyphen is { } hyphen
+                (token, width) => BreakToken(token, width).Select(static part => new ParagraphItem<LayoutToken>(part, part.Width)),
+                discretionaryBreak: static token => token.Hyphen is { } hyphen
                     ? new ParagraphItem<LayoutToken>(LayoutToken.Single(hyphen), hyphen.Width) : null))
             {
-                rows.Add(line.Items.SelectMany(token => token.Pieces).ToList());
+                var row = new List<LayoutPiece>(line.Items.Count);
+                for (int i = 0; i < line.Items.Count; i++)
+                    row.AddRange(line.Items[i].Pieces);
+                rows.Add(row);
                 rowStarts?.Add(sourceStart);
             }
-            if (end < tokens.Count && tokens[end].BreakSourceOffset >= 0)
+
+            if (found < 0)
+                return rows;
+            if (tokens[end].BreakSourceOffset >= 0)
                 sourceStart = tokens[end].BreakSourceOffset + 1;
             start = end + 1;
         }
-        return rows;
     }
 
     /// <remarks>
@@ -84,9 +89,14 @@ internal sealed class LineWrapper(double tabStopPoints, IDocumentTextMeasurer? t
         ParagraphTabStops? tabStops = null, double indent = 0, bool shrinks = false, bool tabsOverMargin = false,
         List<int>? rowStarts = null, int sourceStart = 0, bool useSharedComposition = false)
     {
-        if (useSharedComposition && !shrinks && tokens.All(token => !token.IsTab))
-            return WrapMeasured(tokens, bandFor, bands, rowStarts, sourceStart);
+        return useSharedComposition && !shrinks && !tokens.Exists(static token => token.IsTab)
+            ? WrapMeasured(tokens, bandFor, bands, rowStarts, sourceStart)
+            : WrapWithTabs(tokens, bandFor, bands, tabStops, indent, shrinks, tabsOverMargin, rowStarts, sourceStart);
+    }
 
+    private List<List<LayoutPiece>> WrapWithTabs(List<LayoutToken> tokens, Func<int, TextBand> bandFor, List<TextBand>? bands,
+        ParagraphTabStops? tabStops, double indent, bool shrinks, bool tabsOverMargin, List<int>? rowStarts, int sourceStart)
+    {
         var rows = new List<List<LayoutPiece>>();
         var current = new List<LayoutPiece>();
         var pendingSpace = new List<LayoutToken>();

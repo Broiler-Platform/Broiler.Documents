@@ -1,5 +1,3 @@
-using System;
-
 namespace Broiler.Documents.Model;
 
 /// <summary>What a floating table's position is measured from, in one direction.</summary>

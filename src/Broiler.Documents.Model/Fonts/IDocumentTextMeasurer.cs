@@ -1,4 +1,3 @@
-using System;
 using Broiler.Graphics.Text;
 
 namespace Broiler.Documents.Model.Fonts;

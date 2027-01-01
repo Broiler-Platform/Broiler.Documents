@@ -319,10 +319,6 @@ public sealed partial class DocumentLayout
     }
 
     /// <summary>
-    /// Grows a spanning cell's box down over the rows it covers, now that their
-    /// heights are known.
-    /// </summary>
-    /// <summary>
     /// Makes each group of rows tied by cells that span them, and too tall for
     /// a page, one box that breaks across pages (<see cref="RowBox.Stack"/>),
     /// as Writer splits the rows a merged cell covers and continues the cell
@@ -367,6 +363,10 @@ public sealed partial class DocumentLayout
         }
     }
 
+    /// <summary>
+    /// Grows a spanning cell's box down over the rows it covers, now that their
+    /// heights are known.
+    /// </summary>
     private static void ExtendRowSpans(List<RowBox> rows)
     {
         for (int r = 0; r < rows.Count; r++)
@@ -804,13 +804,15 @@ public sealed partial class DocumentLayout
                 1, Math.Max(1, count));
             int widows = Math.Clamp((keepsDefaultLines ? _styleDefaults.WidowLinesOf(paragraph.Style) : paragraph.Style.WidowLines) ?? 1,
                 1, Math.Max(1, count));
-            if (composed.Lines.Take(orphans).Sum(line => line.Height) > capacity ||
-                composed.Lines.TakeLast(widows).Sum(line => line.Height) > capacity ||
-                (orphans + widows > count && height > capacity))
+            if (height > capacity &&
+                (orphans + widows > count ||
+                 composed.Lines.Take(orphans).Sum(line => line.Height) > capacity ||
+                 composed.Lines.TakeLast(widows).Sum(line => line.Height) > capacity))
                 orphans = widows = 1;
             bool keepAll = paragraph.Style.KeepTogether && height <= capacity;
             var paragraphPieces = new List<CutPiece>();
-            List<(double Top, double Bottom)> blockers = CellObjectsLeavingNoRoom(document, index, anchorTop, width);
+            List<DocumentShape> cellObjects = CellObjects(document, index);
+            List<(double Top, double Bottom)> blockers = ObjectsLeavingNoRoom(cellObjects, anchorTop, width);
             bool firstInCell = inTableCell && lines.Count == 0 && cells.Count == 0 && pieces.Count == 0;
             double cutTop = y;
             for (int lineIndex = 0; lineIndex < count; lineIndex++)
@@ -847,13 +849,8 @@ public sealed partial class DocumentLayout
             // A wrapping object anchored inside a cell belongs to that cell's
             // flow. Reserve its height before the next paragraph (often its
             // caption), and keep its anchor with the object at a page cut.
-            // Use this document's shapes: text boxes have their own paragraph
-            // indices and must not pick up the body's objects by coincidence.
-            var cellObjects = document.Shapes.Where(shape => shape.ParagraphIndex == index &&
-                    shape.OffsetXFromCell && shape.Wraps && !shape.IsPageAnchored && !shape.OffsetFromPage &&
-                    !HiddenWithAnchor(document, shape)).ToList();
-            double objectBottom = cellObjects
-                .Select(shape => anchorTop + shape.OffsetY + BoxHeight(shape)).DefaultIfEmpty(anchorTop).Max();
+            double objectBottom = cellObjects.Count == 0 ? anchorTop
+                : cellObjects.Max(shape => anchorTop + shape.OffsetY + BoxHeight(shape));
             // The cell's first paragraph, its first line pushed below objects
             // that do not follow the text flow, may leave them behind: Writer
             // splits the row there into an empty master text frame holding
@@ -932,6 +929,25 @@ public sealed partial class DocumentLayout
     }
 
     /// <summary>
+    /// The objects text wraps around that are anchored in a cell's paragraph and
+    /// placed from the cell. They are looked for among this document's shapes:
+    /// text boxes have their own paragraph indices and must not pick up the
+    /// body's objects by coincidence.
+    /// </summary>
+    private static List<DocumentShape> CellObjects(RichTextDocument document, int paragraphIndex)
+    {
+        var objects = new List<DocumentShape>();
+        foreach (DocumentShape shape in document.Shapes)
+        {
+            if (shape.ParagraphIndex == paragraphIndex && shape.OffsetXFromCell && shape.Wraps && !shape.IsPageAnchored &&
+                !shape.OffsetFromPage && !HiddenWithAnchor(document, shape))
+                objects.Add(shape);
+        }
+
+        return objects;
+    }
+
+    /// <summary>
     /// The bands, from the top of the cell's flow, that the wrapping objects
     /// anchored in a cell's paragraph keep its lines out of entirely: an object
     /// that wraps top and bottom, or one that leaves too little room beside it
@@ -945,15 +961,11 @@ public sealed partial class DocumentLayout
     /// onto the next page. Where a line has room beside the object, it is left
     /// where it was.
     /// </remarks>
-    private List<(double Top, double Bottom)> CellObjectsLeavingNoRoom(RichTextDocument document, int index, double anchorTop, double width)
+    private List<(double Top, double Bottom)> ObjectsLeavingNoRoom(List<DocumentShape> cellObjects, double anchorTop, double width)
     {
         var blockers = new List<(double Top, double Bottom)>();
-        foreach (DocumentShape shape in document.Shapes)
+        foreach (DocumentShape shape in cellObjects)
         {
-            if (shape.ParagraphIndex != index || !shape.OffsetXFromCell || !shape.Wraps || shape.IsPageAnchored ||
-                shape.OffsetFromPage || HiddenWithAnchor(document, shape))
-                continue;
-
             double boxWidth = BoxWidth(shape);
             double boxHeight = BoxHeight(shape);
             if (boxWidth <= 0 || boxHeight <= 0)
@@ -1017,7 +1029,7 @@ public sealed partial class DocumentLayout
     private const double MinimumWrapRoom = 72;
 
     /// <summary>
-    /// The box a floating table keeps text out of on its page, its clearance
+    /// The boxes the page's floating shapes keep text out of, their clearance
     /// included, in page coordinates.
     /// </summary>
     private IEnumerable<(double Top, double Bottom, double Left, double Right)> GetPageWrappingShapes(int pageNumber, DocumentPageBox setup)

@@ -424,22 +424,6 @@ public static class FontMetadataReader
         }
     }
 
-    private static BFontEmbeddingRights ParseEmbeddingRights(ushort fsType)
-    {
-        BFontEmbeddingPermission permission = (fsType & 0x000F) switch
-        {
-            0x0002 => BFontEmbeddingPermission.Restricted,
-            0x0004 => BFontEmbeddingPermission.PreviewAndPrint,
-            0x0008 => BFontEmbeddingPermission.Editable,
-            _ => BFontEmbeddingPermission.Installable,
-        };
-
-        bool noSubsetting = (fsType & 0x0100) != 0;
-        bool bitmapOnly = (fsType & 0x0200) != 0;
-
-        return BFontEmbeddingRights.FromFsType(fsType);
-    }
-
     private static uint ReadUInt32BigEndian(BinaryReader reader) =>
         ((uint)reader.ReadByte() << 24) |
         ((uint)reader.ReadByte() << 16) |

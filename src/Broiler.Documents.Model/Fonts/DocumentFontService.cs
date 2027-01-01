@@ -86,6 +86,11 @@ public sealed class DocumentFontService : IOperationFontService
     }
 
     /// <summary>Explicitly maps in-memory font program bytes for a family and optional style.</summary>
+    /// <param name="family">The family the program is used for.</param>
+    /// <param name="programBytes">The font program.</param>
+    /// <param name="bold">Whether the program is the family's bold face; null, with <paramref name="italic"/>, for its regular one.</param>
+    /// <param name="italic">Whether the program is the family's italic face.</param>
+    /// <param name="subfamily">Has no effect: the face's own name is read from the program.</param>
     public void AddFontProgram(string family, ReadOnlyMemory<byte> programBytes, bool? bold = null, bool? italic = null, string? subfamily = null)
     {
         ArgumentNullException.ThrowIfNull(family);
@@ -93,7 +98,7 @@ public sealed class DocumentFontService : IOperationFontService
             throw new ArgumentException("Font program bytes cannot be empty.", nameof(programBytes));
 
         FaceProgramSet set = GetOrAddExplicit(family);
-        FontProgramSource source = FontProgramSource.FromBytes(programBytes, family, subfamily ?? (bold == true ? (italic == true ? "Bold Italic" : "Bold") : (italic == true ? "Italic" : "Regular")));
+        FontProgramSource source = FontProgramSource.FromBytes(programBytes, family);
 
         if (bold.HasValue || italic.HasValue)
             set.Set(bold ?? false, italic ?? false, source);
@@ -365,8 +370,8 @@ public sealed class DocumentFontService : IOperationFontService
         public static FontProgramSource FromFile(string path, FontMetadataInfo? metadata = null, int faceIndex = 0) =>
             new() { FilePath = path, Family = metadata?.Family ?? Path.GetFileNameWithoutExtension(path), Metadata = metadata, FaceIndex = faceIndex };
 
-        public static FontProgramSource FromBytes(ReadOnlyMemory<byte> bytes, string family, string subfamily = "Regular", int faceIndex = 0) =>
-            new() { ProgramBytes = bytes, Family = family, FaceIndex = faceIndex };
+        public static FontProgramSource FromBytes(ReadOnlyMemory<byte> bytes, string family) =>
+            new() { ProgramBytes = bytes, Family = family };
     }
 
     private sealed class FaceProgramSet

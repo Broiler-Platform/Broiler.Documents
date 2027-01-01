@@ -134,16 +134,6 @@ public sealed class DocumentNote
     }
 }
 
-/// <summary>
-/// How a document numbers and labels its notes: the format and first number of
-/// each kind, and how the label at the head of a note's text is set. The
-/// default is LibreOffice's: footnotes 1, 2, 3, endnotes i, ii, iii, and the
-/// label at the head of the note at the text's own size.
-/// </summary>
-/// <param name="FootnoteFormat">The format a footnote's number is written in.</param>
-/// <param name="FootnoteStart">The first footnote's number.</param>
-/// <param name="EndnoteFormat">The format an endnote's number is written in.</param>
-/// <param name="EndnoteStart">The first endnote's number.</param>
 /// <summary>Where footnote numbering restarts.</summary>
 public enum NoteNumberingRestart
 {
@@ -170,6 +160,16 @@ public enum FootnotePosition
     DocumentEnd,
 }
 
+/// <summary>
+/// How a document numbers and labels its notes: the format and first number of
+/// each kind, and how the label at the head of a note's text is set. The
+/// default is LibreOffice's: footnotes 1, 2, 3, endnotes i, ii, iii, and the
+/// label at the head of the note at the text's own size.
+/// </summary>
+/// <param name="FootnoteFormat">The format a footnote's number is written in.</param>
+/// <param name="FootnoteStart">The first footnote's number.</param>
+/// <param name="EndnoteFormat">The format an endnote's number is written in.</param>
+/// <param name="EndnoteStart">The first endnote's number.</param>
 /// <param name="RaisedLabels">
 /// True when the label at the head of a note's text is raised like its
 /// citation and the text follows it on the line, as Word sets a note; false

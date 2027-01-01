@@ -434,6 +434,22 @@ public sealed partial class DocumentLayout
     /// </summary>
     private bool Draws(DocumentShape shape) => shape.Printable || _settings.DrawNonPrintingShapes;
 
+    /// <summary><paramref name="shape"/> as it is drawn in <paramref name="bounds"/>, its text and tables set inside.</summary>
+    private LayoutShape PlaceShape(DocumentShape shape, BRect bounds, DocumentPageBox setup)
+    {
+        (List<LayoutLine> text, List<LayoutCell> cells) = PlaceShapeContent(shape, bounds, setup);
+        return new LayoutShape(bounds, shape.Fill, shape.Outline, text,
+            shape.Image, shape.BehindText && !shape.DrawsInFront, shape.ZOrder, cells, shape.Geometry, shape.OutlineWidth)
+        {
+            RotationRadians = shape.RotationRadians,
+            TextFlow = shape.TextFlow,
+            StretchesTextToBox = shape.StretchesTextToBox,
+            TextOutline = shape.TextOutline,
+            TextOutlineWidth = shape.TextOutlineWidth,
+            OutlinePaths = shape.OutlinePaths,
+        };
+    }
+
     /// <summary>
     /// Places a running band's shapes on every page it applies to. The offset
     /// is measured from the top of the page, except for a shape placed against
@@ -477,24 +493,7 @@ public sealed partial class DocumentLayout
             if ((bounds.Width <= 0 || bounds.Height <= 0) && !shape.IsRule)
                 continue;
 
-            (List<LayoutLine> text, List<LayoutCell> cells) = PlaceShapeContent(shape, bounds, setup);
-            placed.Add(new LayoutShape(
-                bounds,
-                shape.Fill,
-                shape.Outline,
-                text,
-                shape.Image,
-                shape.BehindText && !shape.DrawsInFront,
-                shape.ZOrder,
-                cells, shape.Geometry, shape.OutlineWidth)
-            {
-                RotationRadians = shape.RotationRadians,
-                TextFlow = shape.TextFlow,
-                StretchesTextToBox = shape.StretchesTextToBox,
-                TextOutline = shape.TextOutline,
-                TextOutlineWidth = shape.TextOutlineWidth,
-                OutlinePaths = shape.OutlinePaths,
-            });
+            placed.Add(PlaceShape(shape, bounds, setup));
         }
 
         return placed;
@@ -590,17 +589,7 @@ public sealed partial class DocumentLayout
             if (((bounds.Width <= 0 || bounds.Height <= 0) && !shape.IsRule) || !Draws(shape))
                 continue;
 
-            (List<LayoutLine> text, List<LayoutCell> cells) = PlaceShapeContent(shape, bounds, setup);
-            placed.Add(new LayoutShape(bounds, shape.Fill, shape.Outline, text,
-                shape.Image, shape.BehindText && !shape.DrawsInFront, shape.ZOrder, cells, shape.Geometry, shape.OutlineWidth)
-            {
-                RotationRadians = shape.RotationRadians,
-                TextFlow = shape.TextFlow,
-                StretchesTextToBox = shape.StretchesTextToBox,
-                TextOutline = shape.TextOutline,
-                TextOutlineWidth = shape.TextOutlineWidth,
-                OutlinePaths = shape.OutlinePaths,
-            });
+            placed.Add(PlaceShape(shape, bounds, setup));
         }
 
         return placed;

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -460,12 +461,14 @@ public static class CellNumberFormatter
         public string RawPattern { get; set; } = string.Empty;
         public bool IsGeneral { get; set; }
         public bool IsText { get; set; }
-        public bool IsDateTime { get; set; }
+
+        /// <summary>What a date or time pattern is made of, or null for any other.</summary>
+        public List<DtToken>? DateTimeTokens { get; set; }
         public bool IsPercentage { get; set; }
         public int ScalingCommas { get; set; }
         public int MinIntDigits { get; set; } = 1;
-        public int MinDecDigits { get; set; } = 0;
-        public int MaxDecDigits { get; set; } = 0;
+        public int MinDecDigits { get; set; }
+        public int MaxDecDigits { get; set; }
         public bool HasThousandsGrouping { get; set; }
         public bool HasScientific { get; set; }
         public int ExpDigits { get; set; } = 2;
@@ -609,10 +612,10 @@ public static class CellNumberFormatter
         if (section.IsGeneral)
             return new FormattedCellResult(val.ToString("G15", culture), section.Color, CellDataType.Decimal);
 
-        if (section.IsDateTime)
+        if (section.DateTimeTokens is { } tokens)
         {
             DateTime dt = CellDateSerial.FromSerial(val, use1904);
-            string formattedDate = FormatDateTime(dt, val, section.RawPattern, culture);
+            string formattedDate = FormatDateTime(dt, val, tokens, culture);
             return new FormattedCellResult(formattedDate, section.Color, CellDataType.DateTime);
         }
 
@@ -695,9 +698,8 @@ public static class CellNumberFormatter
         return new FormattedCellResult(sbFinal.ToString(), section.Color, dtResult);
     }
 
-    private static string FormatDateTime(DateTime dt, double rawSerial, string pattern, CultureInfo culture)
+    private static string FormatDateTime(DateTime dt, double rawSerial, List<DtToken> tokens, CultureInfo culture)
     {
-        var tokens = TokenizeDateTimePattern(pattern);
         var sb = new StringBuilder();
 
         bool hasAmPm = tokens.Any(t => t.Type == DtTokenType.AmPm);
@@ -956,7 +958,30 @@ public static class CellNumberFormatter
         return rawTokens;
     }
 
+    // The formats read so far. A sheet states a handful and repeats one for every
+    // cell of a column. The formats a document can add to it are bounded: long
+    // ones are read each time, and it starts over when it is full.
+    private const int MaxKnownFormats = 256;
+    private const int MaxKnownFormatLength = 256;
+    private static readonly ConcurrentDictionary<string, List<FormatSection>> KnownFormats = new(StringComparer.Ordinal);
+
     private static List<FormatSection> ParseSections(string formatString)
+    {
+        if (KnownFormats.TryGetValue(formatString, out List<FormatSection>? known))
+            return known;
+
+        List<FormatSection> parsed = ReadSections(formatString);
+        if (formatString.Length <= MaxKnownFormatLength)
+        {
+            if (KnownFormats.Count >= MaxKnownFormats)
+                KnownFormats.Clear();
+            KnownFormats[formatString] = parsed;
+        }
+
+        return parsed;
+    }
+
+    private static List<FormatSection> ReadSections(string formatString)
     {
         var rawSections = SplitSections(formatString);
         var parsed = new List<FormatSection>(rawSections.Count);
@@ -1070,7 +1095,7 @@ public static class CellNumberFormatter
         // Check if date / time pattern
         if (IsDateTimePattern(clean))
         {
-            section.IsDateTime = true;
+            section.DateTimeTokens = TokenizeDateTimePattern(clean);
             return section;
         }
 

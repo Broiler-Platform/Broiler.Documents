@@ -40,7 +40,6 @@ public sealed class DocumentProbeResult
     public string? Diagnostic { get; }
 
     /// <summary>True when <see cref="Confidence"/> is greater than <see cref="DocumentProbeConfidence.None"/>.</summary>
-    /// <summary>True when <see cref="Confidence"/> is greater than <see cref="DocumentProbeConfidence.None"/>.</summary>
     public bool IsMatch => Confidence != DocumentProbeConfidence.None;
 
     /// <summary>Creates a negative probe result indicating the bytes do not match the format.</summary>

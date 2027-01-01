@@ -270,16 +270,9 @@ public sealed partial class DocumentLayout
     }
 
     /// <summary>
-    /// <paramref name="paragraphs"/> with each page field showing its value on
-    /// the page numbered <paramref name="pageNumber"/>, the
-    /// <paramref name="page"/>th of the document; a page count not known yet
-    /// keeps the text the document saved.
+    /// How many pages the section takes up that the document's
+    /// <paramref name="page"/>th page starts in; null while that is not known.
     /// </summary>
-    /// <remarks>
-    /// A number adjusted to another page shows nothing where that page is not
-    /// there, as LibreOffice's does: a "continued on page 2" footer is blank on
-    /// the last page.
-    /// </remarks>
     private int? SectionPageCount(int page)
     {
         if (_sectionPageCounts is null)
@@ -294,6 +287,17 @@ public sealed partial class DocumentLayout
         return count;
     }
 
+    /// <summary>
+    /// <paramref name="paragraphs"/> with each page field showing its value on
+    /// the page numbered <paramref name="pageNumber"/>, the
+    /// <paramref name="page"/>th of the document; a page count not known yet
+    /// keeps the text the document saved.
+    /// </summary>
+    /// <remarks>
+    /// A number adjusted to another page shows nothing where that page is not
+    /// there, as LibreOffice's does: a "continued on page 2" footer is blank on
+    /// the last page.
+    /// </remarks>
     private IReadOnlyList<RichTextParagraph> WithPageFields(IReadOnlyList<RichTextParagraph> paragraphs, int pageNumber, int page,
         ListNumberFormat? pageNumberFormat)
     {
@@ -349,7 +353,7 @@ public sealed partial class DocumentLayout
         (int Paragraph, int Offset)? start = null;
         foreach (LayoutLine line in lines)
         {
-            if (line.ParagraphIndex < 0)
+            if (line.ParagraphIndex < 0 || line.ParagraphIndex > start?.Paragraph)
                 continue;
 
             int offset = line.Pieces.FirstOrDefault(piece => piece.SourceOffset >= 0)?.SourceOffset ?? 0;
@@ -393,14 +397,6 @@ public sealed partial class DocumentLayout
 
         return reference.Text(_bodyParagraphs, from, to);
     }
-
-    /// <summary>
-    /// A running band's lines, each placed from the top of the band, and the
-    /// band's height with its paragraphs' spacing.
-    /// </summary>
-    private (List<LayoutLine> Lines, double Height) ComposeRunning(
-        IReadOnlyList<RichTextParagraph> paragraphs, DocumentPageBox setup, double left, double width) =>
-        ComposeRunning(paragraphs, [], setup, left, width, out _, out _);
 
     /// <summary>
     /// A running band's lines and table cells, each placed from the top of the

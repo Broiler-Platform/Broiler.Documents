@@ -187,8 +187,9 @@ public sealed partial class DocumentLayout
     /// quo_vadis_footnote.fodt, ergo_sum_footnote.fodt).
     /// </remarks>
     /// <param name="layout">The layout that composes the notes.</param>
+    /// <param name="citesNotes">False for a document that cites none, whose lines need no looking through.</param>
     /// <param name="isCollected">True for a note its section sets at its own end.</param>
-    private sealed class PageFootnotes(DocumentLayout layout, Func<DocumentNote, bool> isCollected)
+    private sealed class PageFootnotes(DocumentLayout layout, bool citesNotes, Func<DocumentNote, bool> isCollected)
     {
         private readonly List<NotePart> _onPage = [];
         private readonly List<NotePart> _carried = [];
@@ -201,7 +202,7 @@ public sealed partial class DocumentLayout
         /// <summary>The height the footnotes cited in these lines would add to the page.</summary>
         public double HeightOf(IEnumerable<LayoutLine> lines, DocumentPageBox setup)
         {
-            if (setup.Continuous)
+            if (!citesNotes || setup.Continuous)
                 return 0;
 
             double height = 0;
@@ -238,7 +239,7 @@ public sealed partial class DocumentLayout
         public double Take(IEnumerable<LayoutLine> lines, DocumentPageBox setup, double pageTop, double contentBottom,
             bool cutShort = false)
         {
-            if (setup.Continuous)
+            if (!citesNotes || setup.Continuous)
                 return contentBottom;
 
             double citedBottom = double.NegativeInfinity;

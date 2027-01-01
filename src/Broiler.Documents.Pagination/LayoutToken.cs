@@ -20,7 +20,8 @@ internal sealed class LayoutToken
     /// <summary>True for the token U+2028 makes: end this line here.</summary>
     public bool IsForcedBreak { get; }
 
-    public List<LayoutPiece> Pieces { get; } = [];
+    // Room for one: nearly every token is a word or a gap set in one style.
+    public List<LayoutPiece> Pieces { get; } = new(1);
 
     public double Width { get; private set; }
 
